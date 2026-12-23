@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestones 1–8b establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, an end-to-end offline runner, a hard same-format OCSF + prompt-injection benchmark, a stateful red-team judge (`13`-hole `--selftest`), a 6-stage offline self-hardening loop with `QuarantineQueue` routing, and the Python-stdlib-only `defense_ops/` operational suite (7 operational modules, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **116/116 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–8c establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2/v10.3 Rev C+ (OT/ICS Safe-Stop, escalation-only `CompositeRiskScore`, gated `DECEPTION_REDIRECT`, `"sig_alg": "ed25519"` receipts), gVisor-ready sandbox verification, read-only Tier-3 role contracts, passive Wazuh/Trivy/Abuse.ch/canary OCSF enrichment, the deterministic `pipeline/pre_model_gate.py` (entropy/Z-score + L0 Prompt-Guard), L1 temperature calibration + `L1/L2 disagreement_set` routing, the end-to-end offline runner, the hard same-format OCSF + single-turn/Crescendo prompt-injection benchmark, a stateful red-team judge (`13`-hole `--selftest`), a 6-stage offline self-hardening loop with `QuarantineQueue` routing, and the Python-stdlib-only `defense_ops/` operational suite (7 operational modules, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **121/121 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -24,20 +24,21 @@ Milestones 1–8b establish deterministic local foundations, offline Rev C gover
 │   ├── build_splits.py             # Deterministic SHA-256 grouped 80/10/10 splitter
 │   └── build_l2_triage_dataset.py  # EgressBlock-gated L2 SOC triage JSONL builder
 ├── telemetry/
-│   ├── ocsf_normalizer.py          # Sysmon, Zeek, Suricata JSON -> minimal OCSF (range/type-guarded)
+│   ├── ocsf_normalizer.py          # Sysmon, Zeek, Suricata, Wazuh, Trivy, Abuse.ch, passive canary -> OCSF v1.1.0 (depth/type-guarded)
 │   └── correlate_graph.py          # DuckDB time-window entity subgraph JSON
 ├── analysis/
 │   ├── static_slice.py             # Depth-guarded semgrep --json -> source-to-sink slices
 │   └── sandbox_verify.py           # gVisor-ready pre-fail/post-pass/regression verifier
 ├── gateway/
 │   ├── rev_c_controls.py           # v10.2 (Rev C) fail-closed control-plane gates
-│   └── durable_gateway.py          # SQLite BEGIN IMMEDIATE + depth-guarded trust kernel v10.2 (Ed25519, caps, 60s lease, kill switch, lock-free executor)
+│   └── durable_gateway.py          # SQLite BEGIN IMMEDIATE + v10.3 Rev C+ trust kernel (Ed25519, sig_alg, OT/ICS Safe-Stop, escalation-only CompositeRiskScore, gated DECEPTION_REDIRECT, caps, 60s lease, kill switch)
 ├── agents/
 │   └── tier3_roles.py              # Read-only, zero-tool Tier-3 roles (Tracer/Patcher/Critic/RuleWriter)
 ├── pipeline/
-│   └── offline_runner.py           # End-to-end v10.2 (Rev C) offline lab pipeline runner
+│   ├── pre_model_gate.py           # Deterministic Shannon entropy, Z-score burst, and L0 Prompt-Guard pre-filter
+│   └── offline_runner.py           # End-to-end v10.3 (Rev C+) offline runner (L1 calibration + L1/L2 disagreement_set routing)
 ├── evals/
-│   ├── hard_soc_benchmark.py       # Same-format OCSF + prompt-injection resistance evaluator
+│   ├── hard_soc_benchmark.py       # Same-format OCSF + single-turn PI + multi-turn Crescendo evaluator
 │   ├── gateway_redteam.py          # Stateful World judge, delta-debugging shrink(), 13-hole --selftest
 │   └── self_hardening_loop.py      # 6-stage offline hardening loop routing tainted findings to QuarantineQueue
 ├── colab/
@@ -45,7 +46,7 @@ Milestones 1–8b establish deterministic local foundations, offline Rev C gover
 │   └── train_l2_triage_a100.py     # Layer 2 SOC triage QLoRA trainer (bf16 + 4-bit, no FP8)
 ├── defense_ops/                    # Stdlib-only operational add-ons (7 modules + alerts/common, exit codes 0/1/2, 6 audit fixes)
 ├── deploy/                         # Hardened systemd unit/timer templates & synthetic heartbeat Sigma rule
-└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, and defense_ops suite (116/116 passing)
+└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, defense_ops, and v10.3 synergy suite (121/121 passing)
 ```
 
 ## Verified Lab Results
@@ -94,7 +95,7 @@ python3 -m defense_ops.heartbeat --emit-canary hb-demo-1
 
 ## Local Verification
 
-Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **116/116 tests passing**):
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **121/121 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile

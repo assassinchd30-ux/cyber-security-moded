@@ -6,12 +6,14 @@ import argparse
 import json
 import math
 import sys
+import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 OCSF_VERSION = "1.1.0"
+_MAX_JSON_DEPTH = 64
 
 _SYSMON_HINT_KEYS = frozenset(
     {
@@ -29,6 +31,77 @@ _SURICATA_EVENT_TYPES = frozenset(
     {"alert", "dns", "http", "flow", "tls", "fileinfo", "anomaly"}
 )
 _SURICATA_SEVERITY_MAP = {1: 4, 2: 3, 3: 2}
+_TRIVY_SEVERITY_MAP = {
+    "CRITICAL": 5,
+    "HIGH": 4,
+    "MEDIUM": 3,
+    "LOW": 2,
+    "UNKNOWN": 1,
+}
+_ABUSECH_SOURCES = frozenset({"threatfox", "urlhaus", "abusech", "abuse.ch"})
+_CANARY_SIGNAL_TYPES = frozenset({"canary", "passive_canary", "honeytoken"})
+_SUPPORTED_SOURCES = (
+    "sysmon",
+    "zeek",
+    "suricata",
+    "wazuh",
+    "trivy",
+    "abusech",
+    "passive_canary",
+)
+
+
+def _check_depth(node: Any, _depth: int = 0) -> None:
+    """Reject deeply nested telemetry containers before normalization."""
+    if _depth > _MAX_JSON_DEPTH:
+        raise ValueError("Telemetry record JSON nesting depth exceeded")
+    if isinstance(node, Mapping):
+        for val in node.values():
+            _check_depth(val, _depth + 1)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _check_depth(item, _depth + 1)
+
+
+def _check_json_text_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    """Linear JSON nesting depth guard handling strings and escapes."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("Telemetry JSON nesting depth exceeded")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _strict_int(value: Any, field: str) -> int:
+    """Require an actual integer (rejecting bool) or numeric string."""
+    if isinstance(value, bool):
+        raise TypeError(f"Expected int for {field!r} (bool rejected)")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError(f"Blank integer string for {field!r}")
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer for {field!r}: {value!r}") from exc
+    raise TypeError(f"Expected int for {field!r}, got {type(value).__name__}")
 
 
 def _epoch_to_utc_datetime(epoch: float) -> datetime:
@@ -41,7 +114,7 @@ def _epoch_to_utc_datetime(epoch: float) -> datetime:
 
 
 def parse_timestamp(value: Any) -> tuple[str, int]:
-    """Parse ISO-8601, Sysmon UTC, or Unix epoch timestamps into (ISO UTC, ms)."""
+    """Parse ISO-8601, Sysmon/Abuse.ch UTC, or Unix epoch into (ISO UTC, ms)."""
     if value is None or value == "":
         raise ValueError("Timestamp value is missing")
 
@@ -55,14 +128,26 @@ def parse_timestamp(value: Any) -> tuple[str, int]:
             epoch = float(raw)
         except ValueError:
             iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt_parsed: datetime | None = None
             try:
-                dt = datetime.fromisoformat(iso)
+                dt_parsed = datetime.fromisoformat(iso)
             except ValueError:
-                dt = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S.%f")
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
+                for fmt in (
+                    "%Y-%m-%d %H:%M:%S.%f",
+                    "%Y-%m-%d %H:%M:%S UTC",
+                    "%Y-%m-%d %H:%M:%S",
+                ):
+                    try:
+                        dt_parsed = datetime.strptime(raw, fmt)
+                        break
+                    except ValueError:
+                        continue
+            if dt_parsed is None:
+                raise ValueError(f"Unsupported timestamp format: {value!r}") from None
+            if dt_parsed.tzinfo is None:
+                dt = dt_parsed.replace(tzinfo=UTC)
             else:
-                dt = dt.astimezone(UTC)
+                dt = dt_parsed.astimezone(UTC)
         else:
             dt = _epoch_to_utc_datetime(epoch)
     else:
@@ -74,7 +159,7 @@ def parse_timestamp(value: Any) -> tuple[str, int]:
 
 
 def detect_source(record: Mapping[str, Any]) -> str:
-    """Detect whether a log record originates from sysmon, zeek, or suricata."""
+    """Detect source (sysmon/zeek/suricata/wazuh/trivy/abusech/passive_canary)."""
     channel = str(record.get("Channel", ""))
     if "sysmon" in channel.lower():
         return "sysmon"
@@ -98,6 +183,40 @@ def detect_source(record: Mapping[str, Any]) -> str:
         return "zeek"
     if isinstance(record.get("ts"), (int, float)) and "uid" in record:
         return "zeek"
+
+    if event_type == "defense_ops_heartbeat":
+        return "passive_canary"
+    if str(record.get("signal_type", "")).lower() in _CANARY_SIGNAL_TYPES:
+        return "passive_canary"
+    if "canary_id" in record and any(
+        key in record for key in ("triggered_at", "timestamp", "sent", "time")
+    ):
+        return "passive_canary"
+
+    if isinstance(record.get("rule"), Mapping) and any(
+        key in record for key in ("agent", "manager", "decoder")
+    ):
+        return "wazuh"
+
+    if "VulnerabilityID" in record:
+        return "trivy"
+    if "SchemaVersion" in record and "Results" in record:
+        return "trivy"
+    if "ArtifactName" in record and (
+        "Vulnerabilities" in record or "Results" in record
+    ):
+        return "trivy"
+
+    if str(record.get("source", "")).lower() in _ABUSECH_SOURCES:
+        return "abusech"
+    if "ioc" in record and ("threat_type" in record or "ioc_type" in record):
+        return "abusech"
+    if (
+        "url" in record
+        and ("url_status" in record or "threat" in record)
+        and ("urlhaus_reference" in record or "date_added" in record)
+    ):
+        return "abusech"
 
     raise ValueError(f"Unable to detect telemetry source from keys: {sorted(record)}")
 
@@ -486,13 +605,474 @@ def normalize_suricata(record: Mapping[str, Any]) -> dict[str, Any]:
     return event
 
 
+def _map_wazuh_severity(level: int) -> int:
+    if level >= 12:
+        return 5
+    if level >= 9:
+        return 4
+    if level >= 6:
+        return 3
+    if level >= 3:
+        return 2
+    return 1
+
+
+def normalize_wazuh(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a Wazuh alert JSON record into minimal OCSF v1.1.0."""
+    rule = record.get("rule")
+    if not isinstance(rule, Mapping):
+        raise TypeError("Wazuh record requires mapping 'rule'")
+    raw_level = rule.get("level", 0)
+    level = _strict_int(raw_level, "rule.level")
+    if not 0 <= level <= 15:
+        raise ValueError(f"Wazuh rule.level must be in 0..15, got {level}")
+
+    ts_value = record.get("timestamp") or record.get("time") or record.get("@timestamp")
+    time_iso, time_ms = parse_timestamp(ts_value)
+
+    agent = record.get("agent") if isinstance(record.get("agent"), Mapping) else {}
+    data = record.get("data") if isinstance(record.get("data"), Mapping) else {}
+    mitre = rule.get("mitre") if isinstance(rule.get("mitre"), Mapping) else {}
+    mitre_ids = mitre.get("id")
+    mitre_list = (
+        [str(item).strip().upper() for item in mitre_ids if str(item).strip()]
+        if isinstance(mitre_ids, Sequence) and not isinstance(mitre_ids, (str, bytes))
+        else []
+    )
+
+    event = _base_event(
+        class_uid=2004,
+        class_name="Detection Finding",
+        category_uid=2,
+        activity_id=1,
+        severity_id=_map_wazuh_severity(level),
+        time_iso=time_iso,
+        time_ms=time_ms,
+        raw_source="wazuh",
+        metadata={
+            "product": "Wazuh",
+            "rule_level": level,
+            **({"rule_id": str(rule["id"])} if rule.get("id") is not None else {}),
+        },
+    )
+
+    hostname = agent.get("name") or record.get("host")
+    agent_ip = agent.get("ip")
+    if hostname or agent_ip or agent.get("id") is not None:
+        device: dict[str, Any] = {}
+        if hostname:
+            device["hostname"] = str(hostname)
+        if agent_ip:
+            device["ip"] = str(agent_ip)
+        if agent.get("id") is not None:
+            device["uid"] = str(agent["id"])
+        event["device"] = device
+
+    actor_user = data.get("srcuser") or data.get("dstuser") or record.get("user")
+    if actor_user:
+        event["actor"] = {"user": {"name": str(actor_user)}}
+
+    src_ip = data.get("srcip") or record.get("src_ip")
+    dst_ip = data.get("dstip") or record.get("dst_ip") or agent_ip
+    if src_ip:
+        event["src_endpoint"] = {"ip": str(src_ip)}
+    if dst_ip:
+        event["dst_endpoint"] = {"ip": str(dst_ip)}
+
+    finding: dict[str, Any] = {"category": "wazuh_alert"}
+    if rule.get("id") is not None:
+        finding["uid"] = str(rule["id"])
+    if rule.get("description"):
+        finding["title"] = str(rule["description"])
+    if mitre_list:
+        finding["mitre_ids"] = mitre_list
+    event["finding_info"] = finding
+
+    event["entities"] = _dedupe_entities(
+        [
+            ("host", hostname),
+            ("ip", agent_ip),
+            ("ip", src_ip),
+            ("ip", dst_ip),
+            ("user", actor_user),
+            ("signature", rule.get("id")),
+            *[("mitre", m_id) for m_id in mitre_list],
+        ]
+    )
+    return event
+
+
+def _normalize_single_trivy_vuln(
+    vuln: Mapping[str, Any],
+    *,
+    artifact_name: str | None = None,
+    target_name: str | None = None,
+    fallback_ts: Any = None,
+) -> dict[str, Any]:
+    vuln_id = vuln.get("VulnerabilityID")
+    if not isinstance(vuln_id, str) or not vuln_id.strip():
+        raise ValueError("Trivy vulnerability requires non-empty 'VulnerabilityID'")
+    raw_sev = str(vuln.get("Severity", "UNKNOWN")).strip().upper()
+    severity_id = _TRIVY_SEVERITY_MAP.get(raw_sev, 1)
+
+    ts_value = (
+        vuln.get("PublishedDate")
+        or vuln.get("LastModifiedDate")
+        or vuln.get("CreatedAt")
+        or vuln.get("timestamp")
+        or vuln.get("time")
+        or fallback_ts
+    )
+    time_iso, time_ms = parse_timestamp(ts_value)
+
+    pkg_name = vuln.get("PkgName")
+    installed_ver = vuln.get("InstalledVersion")
+    fixed_ver = vuln.get("FixedVersion")
+    sbom_target = target_name or vuln.get("Target") or artifact_name
+    pkg_path = vuln.get("PkgPath") or sbom_target
+
+    event = _base_event(
+        class_uid=2002,
+        class_name="Vulnerability Finding",
+        category_uid=2,
+        activity_id=1,
+        severity_id=severity_id,
+        time_iso=time_iso,
+        time_ms=time_ms,
+        raw_source="trivy",
+        metadata={
+            "product": "Trivy",
+            "severity": raw_sev,
+            **({"artifact": str(artifact_name)} if artifact_name else {}),
+        },
+    )
+
+    if artifact_name:
+        event["device"] = {"hostname": str(artifact_name)}
+    if pkg_path:
+        event["file"] = {"path": str(pkg_path)}
+
+    finding: dict[str, Any] = {
+        "uid": vuln_id.strip().upper(),
+        "title": str(vuln.get("Title") or f"{vuln_id.strip().upper()} in {pkg_name}"),
+        "category": "vulnerability",
+    }
+    if pkg_name:
+        finding["pkg_name"] = str(pkg_name)
+    if installed_ver:
+        finding["installed_version"] = str(installed_ver)
+    if fixed_ver:
+        finding["fixed_version"] = str(fixed_ver)
+    if sbom_target:
+        finding["sbom_target"] = str(sbom_target)
+    event["finding_info"] = finding
+
+    event["entities"] = _dedupe_entities(
+        [
+            ("cve", vuln_id.strip().upper()),
+            ("package", pkg_name),
+            ("host", artifact_name),
+            ("file", pkg_path),
+        ]
+    )
+    return event
+
+
+def normalize_trivy_report(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Normalize a Trivy scan JSON report into a list of OCSF v1.1.0 findings."""
+    if not isinstance(report, Mapping):
+        raise TypeError(f"Expected Trivy mapping report, got {type(report).__name__}")
+    _check_depth(report)
+    if "VulnerabilityID" in report:
+        return [_normalize_single_trivy_vuln(report)]
+
+    artifact_name = report.get("ArtifactName")
+    fallback_ts = (
+        report.get("CreatedAt") or report.get("timestamp") or report.get("time")
+    )
+    results = report.get("Results")
+    if not isinstance(results, Sequence) or isinstance(results, (str, bytes)):
+        if isinstance(report.get("Vulnerabilities"), Sequence):
+            vulns = report["Vulnerabilities"]
+            return [
+                _normalize_single_trivy_vuln(
+                    v, artifact_name=artifact_name, fallback_ts=fallback_ts
+                )
+                for v in vulns
+                if isinstance(v, Mapping)
+            ]
+        raise ValueError("Trivy report missing 'Results' list or 'VulnerabilityID'")
+
+    events: list[dict[str, Any]] = []
+    for res in results:
+        if not isinstance(res, Mapping):
+            continue
+        target_name = res.get("Target")
+        vulns = res.get("Vulnerabilities") or ()
+        if not isinstance(vulns, Sequence) or isinstance(vulns, (str, bytes)):
+            raise TypeError("Trivy Result 'Vulnerabilities' must be a list")
+        for vuln in vulns:
+            if not isinstance(vuln, Mapping):
+                raise TypeError("Trivy vulnerability entry must be a mapping")
+            events.append(
+                _normalize_single_trivy_vuln(
+                    vuln,
+                    artifact_name=str(artifact_name) if artifact_name else None,
+                    target_name=str(target_name) if target_name else None,
+                    fallback_ts=fallback_ts,
+                )
+            )
+    return events
+
+
+def normalize_trivy(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a single Trivy vulnerability or first finding of a Trivy report."""
+    if "VulnerabilityID" in record:
+        return _normalize_single_trivy_vuln(record)
+    findings = normalize_trivy_report(record)
+    if findings:
+        return findings[0]
+    ts_value = record.get("CreatedAt") or record.get("timestamp") or record.get("time")
+    time_iso, time_ms = parse_timestamp(ts_value)
+    artifact_name = record.get("ArtifactName")
+    event = _base_event(
+        class_uid=2002,
+        class_name="Vulnerability Finding",
+        category_uid=2,
+        activity_id=1,
+        severity_id=1,
+        time_iso=time_iso,
+        time_ms=time_ms,
+        raw_source="trivy",
+        metadata={"product": "Trivy", "vulnerability_count": 0},
+    )
+    if artifact_name:
+        event["device"] = {"hostname": str(artifact_name)}
+        event["entities"] = _dedupe_entities([("host", artifact_name)])
+    event["finding_info"] = {
+        "uid": "TRIVY-CLEAN",
+        "title": "No vulnerabilities reported in Trivy scan",
+        "category": "vulnerability",
+    }
+    return event
+
+
+def normalize_abusech(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize an offline Abuse.ch (ThreatFox / URLhaus) IOC record into OCSF."""
+    ts_value = (
+        record.get("first_seen")
+        or record.get("date_added")
+        or record.get("timestamp")
+        or record.get("time")
+    )
+    time_iso, time_ms = parse_timestamp(ts_value)
+
+    raw_src = str(record.get("source", "")).strip().lower()
+    is_urlhaus = raw_src == "urlhaus" or (
+        "url" in record and ("url_status" in record or "urlhaus_reference" in record)
+    )
+    feed = "urlhaus" if is_urlhaus else "threatfox"
+
+    severity_id = 3
+    confidence: int | None = None
+    if record.get("confidence_level") is not None:
+        confidence = _strict_int(record["confidence_level"], "confidence_level")
+        if not 0 <= confidence <= 100:
+            raise ValueError(
+                f"Abuse.ch confidence_level must be in 0..100, got {confidence}"
+            )
+        if confidence >= 85:
+            severity_id = 4
+        elif confidence >= 50:
+            severity_id = 3
+        else:
+            severity_id = 2
+
+    metadata: dict[str, Any] = {"product": "Abuse.ch", "feed": feed}
+    if confidence is not None:
+        metadata["confidence_level"] = confidence
+
+    dst_ip: str | None = None
+    dst_port: int | None = None
+    domain: str | None = None
+    http_uri: str | None = None
+    ioc_value: str = ""
+    ioc_type: str = str(record.get("ioc_type", "")).strip().lower()
+    malware = record.get("malware") or record.get("threat") or "unknown"
+    threat_type = record.get("threat_type") or record.get("threat") or "ioc_match"
+
+    if is_urlhaus:
+        raw_url = str(record.get("url", "")).strip()
+        if not raw_url:
+            raise ValueError("URLhaus record missing non-empty 'url'")
+        ioc_value = raw_url
+        parsed_url = urllib.parse.urlparse(raw_url)
+        domain = str(record.get("host") or parsed_url.hostname or "").strip() or None
+        http_uri = parsed_url.path or None
+        if parsed_url.port is not None:
+            dst_port = parsed_url.port
+        if str(record.get("url_status", "")).lower() == "online":
+            severity_id = max(severity_id, 4)
+        if record.get("url_status"):
+            metadata["url_status"] = str(record["url_status"]).lower()
+    else:
+        ioc_value = str(record.get("ioc", "")).strip()
+        if not ioc_value:
+            raise ValueError("ThreatFox record missing non-empty 'ioc'")
+        if ioc_type in {"ip:port", "ip"} or ":" in ioc_value:
+            host_part, _, port_part = ioc_value.rpartition(":")
+            if host_part and port_part.isdigit():
+                dst_ip = host_part
+                dst_port = int(port_part)
+            elif ioc_type == "ip":
+                dst_ip = ioc_value
+            else:
+                domain = ioc_value
+        elif "domain" in ioc_type or "url" in ioc_type:
+            if ioc_value.startswith(("http://", "https://")):
+                parsed = urllib.parse.urlparse(ioc_value)
+                domain = parsed.hostname
+                http_uri = parsed.path or None
+            else:
+                domain = ioc_value
+        else:
+            domain = ioc_value
+
+    event = _base_event(
+        class_uid=2004,
+        class_name="Detection Finding",
+        category_uid=2,
+        activity_id=1,
+        severity_id=severity_id,
+        time_iso=time_iso,
+        time_ms=time_ms,
+        raw_source="abusech",
+        metadata=metadata,
+    )
+
+    dst: dict[str, Any] = {}
+    if dst_ip:
+        dst["ip"] = dst_ip
+    if dst_port is not None:
+        dst["port"] = dst_port
+    if domain:
+        dst["domain"] = domain
+    event["dst_endpoint"] = dst
+
+    if http_uri:
+        event["network"] = {"http_uri": http_uri}
+
+    event["finding_info"] = {
+        "uid": str(record.get("id", f"{feed}:{ioc_value}"))[:128],
+        "title": f"Abuse.ch {feed} IOC ({malware}): {threat_type}",
+        "category": str(threat_type),
+        "ioc": ioc_value,
+        "malware": str(malware),
+    }
+    event["entities"] = _dedupe_entities(
+        [
+            ("ip", dst_ip),
+            ("domain", domain),
+            ("ioc", ioc_value),
+            ("malware", malware),
+        ]
+    )
+    return event
+
+
+def normalize_passive_canary(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a passive canary, honeytoken, or heartbeat signal into OCSF."""
+    ts_value = (
+        record.get("triggered_at")
+        or record.get("timestamp")
+        or record.get("sent")
+        or record.get("time")
+    )
+    time_iso, time_ms = parse_timestamp(ts_value)
+
+    is_heartbeat = record.get("event_type") == "defense_ops_heartbeat"
+    raw_sev = record.get("severity_id")
+    if raw_sev is not None:
+        severity_id = _strict_int(raw_sev, "severity_id")
+        if not 0 <= severity_id <= 6:
+            raise ValueError(f"severity_id must be in 0..6, got {severity_id}")
+    else:
+        severity_id = 1 if is_heartbeat else 4
+
+    canary_id = str(
+        record.get("canary_id") or record.get("probe_id") or "canary-unknown"
+    ).strip()
+    signal_type = (
+        "defense_ops_heartbeat"
+        if is_heartbeat
+        else str(record.get("signal_type", "passive_canary")).strip().lower()
+    )
+
+    event = _base_event(
+        class_uid=2004,
+        class_name="Detection Finding",
+        category_uid=2,
+        activity_id=1,
+        severity_id=severity_id,
+        time_iso=time_iso,
+        time_ms=time_ms,
+        raw_source="passive_canary",
+        metadata={
+            "product": "PassiveCanary",
+            "signal_type": signal_type,
+            "canary_id": canary_id,
+        },
+    )
+
+    host = record.get("host") or record.get("hostname")
+    if host:
+        event["device"] = {"hostname": str(host)}
+    src_ip = record.get("source_ip") or record.get("src_ip")
+    if src_ip:
+        event["src_endpoint"] = {"ip": str(src_ip)}
+    target_domain = record.get("target_domain") or record.get("canary_target")
+    dst_ip = record.get("dst_ip") or record.get("dest_ip")
+    if target_domain or dst_ip:
+        dst: dict[str, Any] = {}
+        if target_domain:
+            dst["domain"] = str(target_domain)
+        if dst_ip:
+            dst["ip"] = str(dst_ip)
+        event["dst_endpoint"] = dst
+    canary_path = record.get("canary_path")
+    if canary_path:
+        event["file"] = {"path": str(canary_path)}
+
+    event["finding_info"] = {
+        "uid": canary_id,
+        "title": (
+            f"Synthetic heartbeat probe {canary_id}"
+            if is_heartbeat
+            else f"Passive canary triggered: {canary_id}"
+        ),
+        "category": signal_type,
+    }
+    event["entities"] = _dedupe_entities(
+        [
+            ("host", host),
+            ("ip", src_ip),
+            ("ip", dst_ip),
+            ("domain", target_domain),
+            ("file", canary_path),
+            ("canary", canary_id),
+        ]
+    )
+    return event
+
+
 def normalize_record(
     record: Mapping[str, Any],
     source: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize a single Sysmon, Zeek, or Suricata JSON object into OCSF."""
+    """Normalize a single telemetry JSON object into minimal OCSF v1.1.0."""
     if not isinstance(record, Mapping):
         raise TypeError(f"Expected mapping telemetry record, got {type(record).__name__}")
+    _check_depth(record)
     resolved = source.lower() if source else detect_source(record)
     if resolved == "sysmon":
         return normalize_sysmon(record)
@@ -500,6 +1080,14 @@ def normalize_record(
         return normalize_zeek(record)
     if resolved == "suricata":
         return normalize_suricata(record)
+    if resolved == "wazuh":
+        return normalize_wazuh(record)
+    if resolved == "trivy":
+        return normalize_trivy(record)
+    if resolved == "abusech":
+        return normalize_abusech(record)
+    if resolved == "passive_canary":
+        return normalize_passive_canary(record)
     raise ValueError(f"Unsupported telemetry source: {resolved!r}")
 
 
@@ -522,12 +1110,22 @@ def _load_records(path: Path) -> list[dict[str, Any]]:
             line = raw_line.strip()
             if not line:
                 continue
-            item = json.loads(line)
+            _check_json_text_depth(line)
+            try:
+                item = json.loads(line)
+            except RecursionError as exc:
+                raise ValueError(
+                    f"JSON nesting depth exceeded on line {line_no} of {path}"
+                ) from exc
             if not isinstance(item, dict):
                 raise TypeError(f"Expected JSON object on line {line_no} of {path}")
             out.append(item)
         return out
-    payload = json.loads(text)
+    _check_json_text_depth(text)
+    try:
+        payload = json.loads(text)
+    except RecursionError as exc:
+        raise ValueError(f"JSON nesting depth exceeded in {path}") from exc
     if isinstance(payload, dict):
         return [payload]
     if isinstance(payload, list) and all(isinstance(x, dict) for x in payload):
@@ -537,13 +1135,16 @@ def _load_records(path: Path) -> list[dict[str, Any]]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Normalize Sysmon, Zeek, or Suricata JSON logs into minimal OCSF."
+        description=(
+            "Normalize Sysmon, Zeek, Suricata, Wazuh, Trivy, Abuse.ch, or "
+            "passive canary JSON logs into minimal OCSF v1.1.0."
+        )
     )
     parser.add_argument("--input", type=Path, required=True, help="JSON/JSONL input")
     parser.add_argument("--output", type=Path, required=True, help="OCSF JSONL output")
     parser.add_argument(
         "--source",
-        choices=("sysmon", "zeek", "suricata"),
+        choices=_SUPPORTED_SOURCES,
         default=None,
         help="Force telemetry source instead of auto-detecting",
     )

@@ -5,6 +5,26 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+_EXPORTS: dict[str, str] = {
+    "ALLOWED_DEFENSIVE_ACTIONS": "pipeline.offline_runner",
+    "ApproverCredentials": "pipeline.offline_runner",
+    "CollectorCredentials": "pipeline.offline_runner",
+    "LeastPrivilegeExecutor": "pipeline.offline_runner",
+    "OfflinePipelineRunner": "pipeline.offline_runner",
+    "PatchVerificationSpec": "pipeline.offline_runner",
+    "QuarantinedTriageAdapter": "pipeline.offline_runner",
+    "evaluate_l1_l2_disagreement": "pipeline.offline_runner",
+    "evaluate_layer0_gate": "pipeline.offline_runner",
+    "redact_for_quarantined_model": "pipeline.offline_runner",
+    "temperature_scale_logits": "pipeline.offline_runner",
+    "temperature_scale_probability": "pipeline.offline_runner",
+    "compute_zscore": "pipeline.pre_model_gate",
+    "detect_entropy_and_burst_anomalies": "pipeline.pre_model_gate",
+    "evaluate_pre_model_gate": "pipeline.pre_model_gate",
+    "scan_l0_prompt_guard": "pipeline.pre_model_gate",
+    "shannon_entropy": "pipeline.pre_model_gate",
+}
+
 __all__ = [
     "ALLOWED_DEFENSIVE_ACTIONS",
     "ApproverCredentials",
@@ -13,13 +33,21 @@ __all__ = [
     "OfflinePipelineRunner",
     "PatchVerificationSpec",
     "QuarantinedTriageAdapter",
+    "compute_zscore",
+    "detect_entropy_and_burst_anomalies",
+    "evaluate_l1_l2_disagreement",
     "evaluate_layer0_gate",
+    "evaluate_pre_model_gate",
     "redact_for_quarantined_model",
+    "scan_l0_prompt_guard",
+    "shannon_entropy",
+    "temperature_scale_logits",
+    "temperature_scale_probability",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    if name in __all__:
-        module = importlib.import_module("pipeline.offline_runner")
+    if name in _EXPORTS:
+        module = importlib.import_module(_EXPORTS[name])
         return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

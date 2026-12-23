@@ -19,13 +19,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 import sqlite3
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
@@ -41,6 +43,26 @@ _VALID_MODES: frozenset[str] = frozenset({"auto", "approved"})
 _EVIDENCE_ID_KEYS: tuple[str, ...] = ("target", "target_id", "entity_id", "tenant_id")
 _SECONDS_PER_HOUR = 3600
 _MAX_JSON_DEPTH = 64
+
+DEFAULT_SIG_ALG = "ed25519"
+DECEPTION_ACTION = "DECEPTION_REDIRECT"
+PROTECTED_ASSET_CLASSES: frozenset[str] = frozenset(
+    {"ot_ics", "safety_critical", "domain_controller"}
+)
+CONTAINMENT_ACTIONS: frozenset[str] = frozenset(
+    {
+        "isolate-host",
+        "quarantine-endpoint",
+        "block-domain",
+        "block-ip",
+        "shutdown-host",
+        "disable-account",
+        "contain-host",
+        "DECEPTION_REDIRECT",
+        "deception-redirect",
+    }
+)
+_POLICY_DECISIONS: frozenset[str] = frozenset({"ALLOW", "HUMAN_QUEUE", "DENIED"})
 
 
 class GatewayValidationError(ControlPlaneError):
@@ -77,6 +99,223 @@ class LeaseExpiredError(ControlPlaneError):
 
 class KillSwitchEngagedError(ControlPlaneError):
     """Raised when the SQLite or out-of-band file kill switch is engaged."""
+
+
+class ProtectedAssetSafeStopError(ControlPlaneError):
+    """Raised when OT/ICS Safe-Stop or deception allowlist blocks an action."""
+
+
+class RiskEscalationRequiredError(ControlPlaneError):
+    """Raised when CompositeRiskScore escalates an action to HUMAN_QUEUE."""
+
+
+def _require_unit_float(value: Any, name: str) -> float:
+    """Require a finite float (rejecting bool/None/NaN/Inf) within [0.0, 1.0]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"Expected finite number for {name!r} (bool rejected), "
+            f"got {type(value).__name__}"
+        )
+    num = float(value)
+    if not math.isfinite(num) or not 0.0 <= num <= 1.0:
+        raise ValueError(f"{name!r} must be finite in [0.0, 1.0], got {value!r}")
+    return num
+
+
+def extract_protected_classes(
+    asset_metadata: Mapping[str, Any] | None,
+) -> list[str]:
+    """Extract canonical protected asset classes (inventory.py compatible)."""
+    if asset_metadata is None:
+        return []
+    if not isinstance(asset_metadata, Mapping):
+        raise TypeError(
+            f"Expected mapping asset_metadata, got {type(asset_metadata).__name__}"
+        )
+    candidates: set[str] = set()
+    for single_key in ("asset_class", "criticality_class", "class"):
+        raw = asset_metadata.get(single_key)
+        if isinstance(raw, str) and raw.strip():
+            candidates.add(raw.strip().lower())
+    for list_key in ("tags", "asset_classes", "protected_classes"):
+        raw_seq = asset_metadata.get(list_key)
+        if isinstance(raw_seq, Sequence) and not isinstance(raw_seq, (str, bytes)):
+            for item in raw_seq:
+                if isinstance(item, str) and item.strip():
+                    candidates.add(item.strip().lower())
+    return sorted(candidates & PROTECTED_ASSET_CLASSES)
+
+
+@dataclass(frozen=True)
+class CompositeRiskScore:
+    """Escalation-only bounded risk score (can NEVER override DENY/HUMAN_QUEUE)."""
+
+    model_confidence: float
+    entropy_anomaly: float = 0.0
+    asset_criticality: float = 0.0
+    prompt_injection_risk: float = 0.0
+
+    def __post_init__(self) -> None:
+        _require_unit_float(self.model_confidence, "model_confidence")
+        _require_unit_float(self.entropy_anomaly, "entropy_anomaly")
+        _require_unit_float(self.asset_criticality, "asset_criticality")
+        _require_unit_float(self.prompt_injection_risk, "prompt_injection_risk")
+
+    @property
+    def score(self) -> float:
+        """Compute weighted composite risk score strictly in [0.0, 1.0]."""
+        weighted = (
+            0.35 * float(self.model_confidence)
+            + 0.25 * float(self.asset_criticality)
+            + 0.20 * float(self.entropy_anomaly)
+            + 0.20 * float(self.prompt_injection_risk)
+        )
+        return round(min(1.0, max(0.0, weighted)), 6)
+
+    def evaluate_escalation(
+        self,
+        *,
+        base_decision: str,
+        escalation_threshold: float = 0.70,
+    ) -> dict[str, Any]:
+        """Escalate ALLOW -> HUMAN_QUEUE if >= threshold; never downgrade denials."""
+        if base_decision not in _POLICY_DECISIONS:
+            raise ValueError(
+                f"base_decision must be one of {sorted(_POLICY_DECISIONS)}, "
+                f"got {base_decision!r}"
+            )
+        threshold = _require_unit_float(escalation_threshold, "escalation_threshold")
+        current_score = self.score
+        if base_decision in {"DENIED", "HUMAN_QUEUE"}:
+            return {
+                "decision": base_decision,
+                "base_decision": base_decision,
+                "score": current_score,
+                "escalation_threshold": threshold,
+                "escalated": False,
+                "can_override_deny": False,
+                "reason": "hard_invariant_preserved",
+            }
+        if current_score >= threshold:
+            return {
+                "decision": "HUMAN_QUEUE",
+                "base_decision": base_decision,
+                "score": current_score,
+                "escalation_threshold": threshold,
+                "escalated": True,
+                "can_override_deny": False,
+                "reason": "composite_risk_escalation",
+            }
+        return {
+            "decision": "ALLOW",
+            "base_decision": base_decision,
+            "score": current_score,
+            "escalation_threshold": threshold,
+            "escalated": False,
+            "can_override_deny": False,
+            "reason": "below_escalation_threshold",
+        }
+
+
+def _coerce_risk_score(
+    risk_score: CompositeRiskScore | float | None,
+) -> CompositeRiskScore | None:
+    if risk_score is None:
+        return None
+    if isinstance(risk_score, CompositeRiskScore):
+        return risk_score
+    scalar = _require_unit_float(risk_score, "risk_score")
+    return CompositeRiskScore(
+        model_confidence=scalar,
+        entropy_anomaly=scalar,
+        asset_criticality=scalar,
+        prompt_injection_risk=scalar,
+    )
+
+
+def evaluate_gateway_policy(
+    *,
+    action: str,
+    mode: str,
+    target_id: str,
+    required_approvals: int,
+    asset_metadata: Mapping[str, Any] | None = None,
+    risk_score: CompositeRiskScore | float | None = None,
+    escalation_threshold: float = 0.70,
+    deception_allowlist: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate OT/ICS Safe-Stop, deception allowlist, and escalation-only risk."""
+    protected_classes = extract_protected_classes(asset_metadata)
+    base_decision = "ALLOW"
+    reason = "policy_allow"
+    error_cls: type[ControlPlaneError] | None = None
+
+    if protected_classes and action in CONTAINMENT_ACTIONS:
+        classes_str = ", ".join(protected_classes)
+        if action == DECEPTION_ACTION:
+            base_decision = "DENIED"
+            reason = (
+                f"ot_ics_safe_stop: {DECEPTION_ACTION} denied on protected "
+                f"asset class ({classes_str})"
+            )
+            error_cls = ProtectedAssetSafeStopError
+        elif mode == "auto":
+            base_decision = "DENIED"
+            reason = (
+                f"ot_ics_safe_stop: automated containment ({action}) denied on "
+                f"protected asset class ({classes_str}); route to HUMAN_QUEUE"
+            )
+            error_cls = ProtectedAssetSafeStopError
+        elif required_approvals < 2:
+            base_decision = "HUMAN_QUEUE"
+            reason = (
+                f"ot_ics_safe_stop: protected asset class ({classes_str}) "
+                "requires human quorum >= 2"
+            )
+            error_cls = ProtectedAssetSafeStopError
+
+    if action == DECEPTION_ACTION and base_decision == "ALLOW":
+        if mode != "approved" or required_approvals < 2:
+            base_decision = "DENIED"
+            reason = (
+                f"{DECEPTION_ACTION} requires approved mode with quorum >= 2 "
+                f"(got mode={mode!r}, required_approvals={required_approvals})"
+            )
+            error_cls = ProtectedAssetSafeStopError
+        elif deception_allowlist is not None and target_id not in deception_allowlist:
+            base_decision = "DENIED"
+            reason = f"deception_target_not_allowlisted: {target_id!r}"
+            error_cls = ProtectedAssetSafeStopError
+
+    risk_obj = _coerce_risk_score(risk_score)
+    risk_result: dict[str, Any] | None = None
+    final_decision = base_decision
+    if risk_obj is not None:
+        risk_result = risk_obj.evaluate_escalation(
+            base_decision=base_decision,
+            escalation_threshold=escalation_threshold,
+        )
+        final_decision = str(risk_result["decision"])
+        if risk_result["escalated"]:
+            if mode == "auto" or required_approvals < 2:
+                reason = (
+                    f"composite_risk_escalation: score={risk_result['score']} >= "
+                    f"threshold={risk_result['escalation_threshold']} requires "
+                    "HUMAN_QUEUE"
+                )
+                error_cls = RiskEscalationRequiredError
+            else:
+                # Already under approved human quorum >= 2; preserve allow with audit.
+                final_decision = "ALLOW"
+
+    return {
+        "decision": final_decision,
+        "base_decision": base_decision,
+        "protected_classes": protected_classes,
+        "reason": reason,
+        "error_cls": error_cls,
+        "risk_evaluation": risk_result,
+    }
 
 
 def require_strict_int(
@@ -307,6 +546,8 @@ class DurableGateway:
         auto_cap_per_hour: int = 5,
         approved_cap_per_hour: int = 3,
         lease_seconds: int = 60,
+        deception_target_allowlist: Sequence[str] | None = None,
+        risk_escalation_threshold: float = 0.70,
     ) -> None:
         self.auto_cap_per_hour = require_strict_int(
             auto_cap_per_hour, "auto_cap_per_hour", minimum=1
@@ -316,6 +557,17 @@ class DurableGateway:
         )
         self.lease_seconds = require_strict_int(
             lease_seconds, "lease_seconds", minimum=1
+        )
+        self.risk_escalation_threshold = _require_unit_float(
+            risk_escalation_threshold, "risk_escalation_threshold"
+        )
+        self.deception_target_allowlist: frozenset[str] | None = (
+            frozenset(
+                validate_ascii_identifier(t, "deception_target")
+                for t in deception_target_allowlist
+            )
+            if deception_target_allowlist is not None
+            else None
         )
         self.db_path = str(db_path)
         self.kill_switch_file = kill_switch_file
@@ -472,6 +724,116 @@ class DurableGateway:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_policies (
+                    tenant_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    protected_classes TEXT NOT NULL,
+                    criticality TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, target_id)
+                )
+                """
+            )
+
+    def register_asset_policy(
+        self,
+        tenant_id: str,
+        target_id: str,
+        asset_metadata: Mapping[str, Any],
+        *,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist protected asset class metadata (defense_ops/inventory compatible)."""
+        ten = validate_ascii_identifier(tenant_id, "tenant_id")
+        tid = validate_ascii_identifier(target_id, "target_id")
+        protected = extract_protected_classes(asset_metadata)
+        crit = str(asset_metadata.get("criticality", "medium")).strip().lower()
+        ts = self._now(now_ts)
+        with self._write_tx():
+            self._conn.execute(
+                """
+                INSERT INTO asset_policies
+                    (tenant_id, target_id, protected_classes, criticality, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id, target_id) DO UPDATE SET
+                    protected_classes=excluded.protected_classes,
+                    criticality=excluded.criticality,
+                    updated_at=excluded.updated_at
+                """,
+                (ten, tid, json.dumps(protected), crit, ts),
+            )
+        return {
+            "tenant_id": ten,
+            "target_id": tid,
+            "protected_classes": protected,
+            "criticality": crit,
+            "updated_at": ts,
+        }
+
+    def _lookup_asset_policy(
+        self, tenant_id: str, target_id: str
+    ) -> dict[str, Any] | None:
+        policy_row = self._conn.execute(
+            """
+            SELECT protected_classes, criticality
+            FROM asset_policies
+            WHERE tenant_id = ? AND target_id = ?
+            """,
+            (tenant_id, target_id),
+        ).fetchone()
+        if policy_row is None:
+            return None
+        parsed_classes = json.loads(policy_row["protected_classes"])
+        return {
+            "tags": list(parsed_classes),
+            "criticality": str(policy_row["criticality"]),
+        }
+
+    def _merge_asset_metadata(
+        self,
+        tenant_id: str,
+        target_id: str,
+        inline_metadata: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        persisted = self._lookup_asset_policy(tenant_id, target_id)
+        if persisted is None and inline_metadata is None:
+            return None
+        merged_classes = set(extract_protected_classes(persisted))
+        merged_classes.update(extract_protected_classes(inline_metadata))
+        crit = "medium"
+        if persisted is not None:
+            crit = str(persisted.get("criticality", crit))
+        if inline_metadata is not None and inline_metadata.get("criticality"):
+            crit = str(inline_metadata["criticality"])
+        return {"tags": sorted(merged_classes), "criticality": crit}
+
+    def _validate_action_or_reject(
+        self,
+        value: Any,
+        proposal: Mapping[str, Any],
+        *,
+        defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
+    ) -> str:
+        if value == DECEPTION_ACTION:
+            return DECEPTION_ACTION
+        return self._validate_identifier_or_reject(
+            value, "action", proposal, defer_queue=defer_queue
+        )
+
+    def _get_active_approver_pubkeys(self, order_id: str) -> list[str]:
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT oa.approver_pubkey_hex
+            FROM order_approvals oa
+            JOIN approver_keys ak ON ak.pubkey_hex = oa.approver_pubkey_hex
+            WHERE oa.order_id = ? AND ak.revoked = 0
+            ORDER BY oa.approver_pubkey_hex
+            """,
+            (order_id,),
+        ).fetchall()
+        return [str(item["approver_pubkey_hex"]) for item in rows]
 
     def _reject_to_analyst_queue(
         self,
@@ -726,9 +1088,11 @@ class DurableGateway:
         action: str,
         mode: str = "approved",
         required_approvals: int = 2,
+        asset_metadata: Mapping[str, Any] | None = None,
+        risk_score: CompositeRiskScore | float | None = None,
         now_ts: int | None = None,
     ) -> dict[str, Any]:
-        """Verify collector signature, IDs, and canonical dedup, then store order."""
+        """Verify collector signature, IDs, policy, and dedup, then store order."""
         ts = self._now(now_ts)
         req_approvals = require_strict_int(
             required_approvals, "required_approvals", minimum=0
@@ -753,8 +1117,26 @@ class DurableGateway:
         cid = self._validate_identifier_or_reject(collector_id, "collector_id", summary)
         tid = self._validate_identifier_or_reject(target_id, "target_id", summary)
         ten = self._validate_identifier_or_reject(tenant_id, "tenant_id", summary)
-        act = self._validate_identifier_or_reject(action, "action", summary)
+        act = self._validate_action_or_reject(action, summary)
         self._assert_kill_switch_open(summary)
+
+        merged_metadata = self._merge_asset_metadata(ten, tid, asset_metadata)
+        policy = evaluate_gateway_policy(
+            action=act,
+            mode=mode,
+            target_id=tid,
+            required_approvals=req_approvals,
+            asset_metadata=merged_metadata,
+            risk_score=risk_score,
+            escalation_threshold=self.risk_escalation_threshold,
+            deception_allowlist=self.deception_target_allowlist,
+        )
+        if policy["decision"] != "ALLOW":
+            summary["policy_decision"] = policy["decision"]
+            summary["protected_classes"] = policy["protected_classes"]
+            self._reject_to_analyst_queue(summary, policy["reason"])
+            err_cls = policy["error_cls"] or ProtectedAssetSafeStopError
+            raise err_cls(policy["reason"])
 
         collector = self._get_active_collector(cid, summary, "intake")
         try:
@@ -1054,6 +1436,31 @@ class DurableGateway:
                             self._emit_or_defer_rejection(summary, reason, deferred)
                             raise InsufficientApprovalsError(reason)
 
+                    persisted_policy = self._lookup_asset_policy(
+                        order["tenant_id"], order["target_id"]
+                    )
+                    policy = evaluate_gateway_policy(
+                        action=order["action"],
+                        mode=order["mode"],
+                        target_id=order["target_id"],
+                        required_approvals=int(order["required_approvals"]),
+                        asset_metadata=persisted_policy,
+                        escalation_threshold=self.risk_escalation_threshold,
+                        deception_allowlist=self.deception_target_allowlist,
+                    )
+                    if policy["decision"] != "ALLOW":
+                        self._emit_or_defer_rejection(
+                            {
+                                **summary,
+                                "policy_decision": policy["decision"],
+                                "protected_classes": policy["protected_classes"],
+                            },
+                            policy["reason"],
+                            deferred,
+                        )
+                        err_cls = policy["error_cls"] or ProtectedAssetSafeStopError
+                        raise err_cls(policy["reason"])
+
                     self._assert_blast_radius_available(
                         order["mode"], ts, summary, defer_queue=deferred
                     )
@@ -1098,6 +1505,7 @@ class DurableGateway:
         self._assert_kill_switch_open(summary)
 
         deferred: list[tuple[Mapping[str, Any], str]] = []
+        active_approvers: list[str] = []
         try:
             with self._write_tx():
                 self._assert_kill_switch_open(summary, defer_queue=deferred)
@@ -1151,9 +1559,36 @@ class DurableGateway:
                     self._emit_or_defer_rejection(summary, reason, deferred)
                     raise LeaseExpiredError(reason)
 
+                persisted_policy = self._lookup_asset_policy(
+                    order["tenant_id"], order["target_id"]
+                )
+                policy = evaluate_gateway_policy(
+                    action=order["action"],
+                    mode=order["mode"],
+                    target_id=order["target_id"],
+                    required_approvals=int(order["required_approvals"]),
+                    asset_metadata=persisted_policy,
+                    escalation_threshold=self.risk_escalation_threshold,
+                    deception_allowlist=self.deception_target_allowlist,
+                )
+                if policy["decision"] != "ALLOW":
+                    self._emit_or_defer_rejection(
+                        {
+                            **summary,
+                            "policy_decision": policy["decision"],
+                            "protected_classes": policy["protected_classes"],
+                        },
+                        policy["reason"],
+                        deferred,
+                    )
+                    err_cls = policy["error_cls"] or ProtectedAssetSafeStopError
+                    raise err_cls(policy["reason"])
+
                 self._assert_blast_radius_available(
                     order["mode"], ts, summary, defer_queue=deferred
                 )
+
+                active_approvers = self._get_active_approver_pubkeys(oid)
 
                 try:
                     self._conn.execute(
@@ -1180,14 +1615,28 @@ class DurableGateway:
         finally:
             self._flush_deferred_rejections(deferred)
 
-        receipt: dict[str, Any] = {
+        receipt_body: dict[str, Any] = {
+            "schema": "audit_receipt_v1",
+            "sig_alg": DEFAULT_SIG_ALG,
             "order_id": oid,
+            "collector_id": order["collector_id"],
+            "tenant_id": order["tenant_id"],
+            "action": order["action"],
             "mode": order["mode"],
             "target_id": order["target_id"],
+            "evidence_sha256": order["evidence_sha256"],
+            "order_digest": order["order_digest"],
+            "approver_pubkeys": active_approvers,
             "executed_at": ts,
             "lease_nonce": stored_token,
             "status": "executed",
         }
+        receipt_digest = hashlib.sha256(
+            json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode(
+                "ascii"
+            )
+        ).hexdigest()
+        receipt: dict[str, Any] = {**receipt_body, "receipt_sha256": receipt_digest}
 
         if executor is not None:
             if self.in_transaction:

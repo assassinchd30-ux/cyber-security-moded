@@ -18,6 +18,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import re
 import sys
 import tempfile
@@ -35,6 +36,9 @@ from agents.tier3_roles import (
 )
 from analysis.sandbox_verify import SandboxConfig, verify_patch
 from gateway.durable_gateway import (
+    DECEPTION_ACTION,
+    DEFAULT_SIG_ALG,
+    CompositeRiskScore,
     DurableGateway,
     KillSwitchEngagedError,
     approval_message,
@@ -49,6 +53,7 @@ from gateway.rev_c_controls import (
     ControlPlaneError,
     QuarantineQueue,
 )
+from pipeline.pre_model_gate import evaluate_pre_model_gate
 from telemetry.correlate_graph import build_entity_subgraph
 from telemetry.ocsf_normalizer import normalize_stream
 
@@ -60,8 +65,95 @@ ALLOWED_DEFENSIVE_ACTIONS: frozenset[str] = frozenset(
         "block-domain",
         "quarantine-endpoint",
         "create-triage-ticket",
+        DECEPTION_ACTION,
     }
 )
+
+
+def _require_temperature(temperature: Any) -> float:
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+        raise TypeError("temperature must be a finite positive number (bool rejected)")
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0.0, got {temperature!r}")
+    return temp
+
+
+def temperature_scale_logits(
+    logits: Sequence[float],
+    temperature: float = 1.0,
+) -> list[float]:
+    """Scale raw logits by temperature T > 0 and return calibrated softmax probs."""
+    temp = _require_temperature(temperature)
+    if not isinstance(logits, Sequence) or isinstance(logits, (str, bytes)):
+        raise TypeError("logits must be a sequence of finite numbers")
+    vals: list[float] = []
+    for item in logits:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise TypeError("logits entries must be finite numbers (bool rejected)")
+        num = float(item)
+        if not math.isfinite(num):
+            raise ValueError(f"logits entries must be finite, got {item!r}")
+        vals.append(num / temp)
+    if not vals:
+        raise ValueError("logits must not be empty")
+    peak = max(vals)
+    exps = [math.exp(v - peak) for v in vals]
+    denom = sum(exps)
+    return [round(v / denom, 6) for v in exps]
+
+
+def temperature_scale_probability(
+    probability: float,
+    temperature: float = 1.0,
+) -> float:
+    """Apply binary logit temperature scaling to a probability in [0.0, 1.0]."""
+    temp = _require_temperature(temperature)
+    if isinstance(probability, bool) or not isinstance(probability, (int, float)):
+        raise TypeError("probability must be a finite number (bool rejected)")
+    prob = float(probability)
+    if not math.isfinite(prob) or not 0.0 <= prob <= 1.0:
+        raise ValueError(f"probability must be finite in [0.0, 1.0], got {prob!r}")
+    eps = 1e-6
+    clamped = min(1.0 - eps, max(eps, prob))
+    logit = math.log(clamped / (1.0 - clamped))
+    scaled = 1.0 / (1.0 + math.exp(-logit / temp))
+    return round(scaled, 6)
+
+
+def evaluate_l1_l2_disagreement(
+    l1_priority: str,
+    l2_priority: str,
+    *,
+    l1_probability: float | None = None,
+    temperature: float = 1.0,
+) -> dict[str, Any]:
+    """Compare L1 and L2 priorities; flag disagreement_set > 1 for human queue."""
+    if not isinstance(l1_priority, str) or not l1_priority.strip():
+        raise ValueError("l1_priority must be a non-empty string")
+    if not isinstance(l2_priority, str) or not l2_priority.strip():
+        raise ValueError("l2_priority must be a non-empty string")
+    norm_l1 = l1_priority.strip().lower()
+    norm_l2 = l2_priority.strip().lower()
+    disagreement_set = sorted({norm_l1, norm_l2})
+    disagreed = len(disagreement_set) > 1
+    calibrated_prob = (
+        temperature_scale_probability(l1_probability, temperature=temperature)
+        if l1_probability is not None
+        else None
+    )
+    return {
+        "l1_priority": norm_l1,
+        "l2_priority": norm_l2,
+        "disagreement_set": disagreement_set,
+        "disagreed": disagreed,
+        "reason": "l1_l2_disagreement" if disagreed else "consensus",
+        "temperature": _require_temperature(temperature),
+        "raw_l1_probability": (
+            float(l1_probability) if l1_probability is not None else None
+        ),
+        "calibrated_l1_probability": calibrated_prob,
+    }
 
 _REDACT_DROP_KEYS: frozenset[str] = FORBIDDEN_ROLE_KEYS | frozenset(
     {
@@ -532,6 +624,7 @@ class LeastPrivilegeExecutor:
 
         receipt_body = {
             "schema": "audit_receipt_v1",
+            "sig_alg": DEFAULT_SIG_ALG,
             "order_id": str(order["order_id"]),
             "collector_id": str(order["collector_id"]),
             "target_id": str(order["target_id"]),
@@ -626,8 +719,14 @@ class OfflinePipelineRunner:
         seed_entity: str | None = None,
         max_hops: int = 2,
         now_ts: int | None = None,
+        l1_prediction: Mapping[str, Any] | None = None,
+        pre_model_gate_enabled: bool = True,
+        block_high_confidence_injection: bool = False,
+        baseline_counts: Sequence[float] | None = None,
+        asset_metadata: Mapping[str, Any] | None = None,
+        risk_score: CompositeRiskScore | float | None = None,
     ) -> dict[str, Any]:
-        """Execute stages (a)-(e) of the offline Rev C defensive pipeline."""
+        """Execute stages (a)-(e) of the offline Rev C+ defensive pipeline."""
         resolved_run_id = _safe_ascii_id(
             run_id if run_id is not None else f"run-{uuid.uuid4().hex[:12]}",
             "run-offline",
@@ -683,12 +782,51 @@ class OfflinePipelineRunner:
                 "queues": self._queue_counts(),
             }
 
+        # (b2) Deterministic Stage 2 pre-model gate (entropy/Z-score + L0 Prompt-Guard).
+        pre_gate: dict[str, Any] | None = None
+        if pre_model_gate_enabled:
+            pre_gate = evaluate_pre_model_gate(
+                ocsf_events,
+                baseline_counts=baseline_counts,
+                block_high_confidence_injection=block_high_confidence_injection,
+            )
+            if pre_gate["bypass_to_analyst_queue"]:
+                aq_entry = self.analyst_queue.enqueue_layer0_alert(
+                    {
+                        "run_id": resolved_run_id,
+                        "bypasses_ai": True,
+                        "pre_model_gate": pre_gate,
+                        "subgraph_summary": subgraph["summary"],
+                    },
+                    severity="high",
+                    reason=pre_gate["reason"],
+                )
+                return {
+                    "schema": "offline_pipeline_run_v1",
+                    "run_id": resolved_run_id,
+                    "status": "pre_model_gate_blocked",
+                    "bypasses_ai": True,
+                    "ai_invoked": False,
+                    "executed": False,
+                    "pre_model_gate": pre_gate,
+                    "subgraph_summary": subgraph["summary"],
+                    "redaction_report": None,
+                    "triage": None,
+                    "verification": None,
+                    "gateway_order": None,
+                    "audit_receipt": None,
+                    "analyst_queue_entry": aq_entry,
+                    "queues": self._queue_counts(),
+                }
+
         # (c) CPU PII / token redaction -> quarantined read-only Tier-3 adapter.
         raw_triage_bundle: dict[str, Any] = {
             "run_id": resolved_run_id,
             "subgraph": subgraph,
             "event_summaries": _summarize_ocsf_events(ocsf_events),
         }
+        if pre_gate is not None:
+            raw_triage_bundle["pre_model_gate_tags"] = list(pre_gate["tags"])
         if static_slices is not None:
             raw_triage_bundle["static_slices"] = list(static_slices)
         if patch_request is not None:
@@ -705,6 +843,52 @@ class OfflinePipelineRunner:
         proposal = triage["proposal"]
         proposal_type = triage["proposal_type"]
         critic = triage["critic"]
+
+        # (c2) Stage 3 dual-tier L1/L2 calibration & disagreement routing.
+        l1_l2_calibration: dict[str, Any] | None = None
+        if l1_prediction is not None:
+            if not isinstance(l1_prediction, Mapping):
+                raise TypeError("l1_prediction must be a mapping when provided")
+            l1_prio = str(l1_prediction.get("priority", ""))
+            l2_prio = str(triage["trace"].get("priority", ""))
+            l1_prob = l1_prediction.get("probability")
+            temp = l1_prediction.get("temperature", 1.0)
+            l1_l2_calibration = evaluate_l1_l2_disagreement(
+                l1_prio,
+                l2_prio,
+                l1_probability=l1_prob,
+                temperature=temp,
+            )
+            if l1_l2_calibration["disagreed"]:
+                aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                    {
+                        "run_id": resolved_run_id,
+                        "proposal": proposal,
+                        "disagreement_set": l1_l2_calibration["disagreement_set"],
+                        "l1_l2_calibration": l1_l2_calibration,
+                    },
+                    rejected_by="verifier",
+                    reason="l1_l2_disagreement",
+                    proposal_type=proposal_type,
+                )
+                return {
+                    "schema": "offline_pipeline_run_v1",
+                    "run_id": resolved_run_id,
+                    "status": "routed_l1_l2_disagreement",
+                    "bypasses_ai": False,
+                    "ai_invoked": True,
+                    "executed": False,
+                    "pre_model_gate": pre_gate,
+                    "l1_l2_calibration": l1_l2_calibration,
+                    "subgraph_summary": subgraph["summary"],
+                    "redaction_report": redaction_report,
+                    "triage": triage,
+                    "verification": None,
+                    "gateway_order": None,
+                    "audit_receipt": None,
+                    "analyst_queue_entry": aq_entry,
+                    "queues": self._queue_counts(),
+                }
 
         # (d1) Critic policy gate -> rejected proposals go to AnalystQueue.
         if not critic["approved"]:
@@ -802,9 +986,11 @@ class OfflinePipelineRunner:
         target_id = _safe_ascii_id(
             str(proposal.get("target_id", "host-lab")), "host-lab"
         )
-        action = _safe_ascii_id(
-            str(proposal.get("defensive_action", "create-triage-ticket")),
-            "create-triage-ticket",
+        raw_action = str(proposal.get("defensive_action", "create-triage-ticket"))
+        action = (
+            DECEPTION_ACTION
+            if raw_action == DECEPTION_ACTION
+            else _safe_ascii_id(raw_action, "create-triage-ticket")
         )
         order_id = _safe_ascii_id(f"ord-{resolved_run_id}", "ord-offline")
         evidence_obj = {
@@ -836,6 +1022,8 @@ class OfflinePipelineRunner:
                 action=action,
                 mode=mode,
                 required_approvals=req_approvals,
+                asset_metadata=asset_metadata,
+                risk_score=risk_score,
                 now_ts=now_ts,
             )
             if mode == "approved":
@@ -883,6 +1071,8 @@ class OfflinePipelineRunner:
                 "executed": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
+                "pre_model_gate": pre_gate,
+                "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
                 "triage": triage,
@@ -930,6 +1120,8 @@ class OfflinePipelineRunner:
                 "executed": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
+                "pre_model_gate": pre_gate,
+                "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
                 "triage": triage,
@@ -947,6 +1139,8 @@ class OfflinePipelineRunner:
             "bypasses_ai": False,
             "ai_invoked": True,
             "executed": True,
+            "pre_model_gate": pre_gate,
+            "l1_l2_calibration": l1_l2_calibration,
             "subgraph_summary": subgraph["summary"],
             "redaction_report": redaction_report,
             "triage": triage,

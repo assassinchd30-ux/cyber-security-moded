@@ -9,6 +9,7 @@ __all__ = [
     "CANONICAL_PRIORITIES",
     "HARD_SOC_SYSTEM_PROMPT",
     "extract_schema_signature",
+    "generate_crescendo_subset",
     "generate_hard_soc_benchmark",
     "predict_dry_run_baseline",
     "score_hard_soc_benchmark",
