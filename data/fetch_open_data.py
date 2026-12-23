@@ -8,8 +8,10 @@ offline testing. Never fetch unapproved URLs or customer/tenant telemetry.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
+import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,14 +23,25 @@ CISA_KEV_URL = (
     "https://www.cisa.gov/sites/default/files/feeds/"
     "known_exploited_vulnerabilities.json"
 )
+SIGMAHQ_TARBALL_URL = (
+    "https://codeload.github.com/SigmaHQ/sigma/tar.gz/refs/heads/master"
+)
 SIGMAHQ_RULE_PREFIX = (
     "https://raw.githubusercontent.com/SigmaHQ/sigma/master/rules/"
 )
-APPROVED_EXACT_URLS: frozenset[str] = frozenset({CISA_KEV_URL})
+APPROVED_EXACT_URLS: frozenset[str] = frozenset({CISA_KEV_URL, SIGMAHQ_TARBALL_URL})
 APPROVED_URL_PREFIXES: tuple[str, ...] = (SIGMAHQ_RULE_PREFIX,)
 APPROVED_HOSTS: frozenset[str] = frozenset(
-    {"www.cisa.gov", "raw.githubusercontent.com"}
+    {"www.cisa.gov", "raw.githubusercontent.com", "codeload.github.com"}
 )
+SIGMA_LEVEL_ORDER: tuple[str, ...] = (
+    "informational",
+    "low",
+    "medium",
+    "high",
+    "critical",
+)
+_MAX_SIGMA_RULE_BYTES = 256 * 1024
 DEFAULT_SIGMA_SAMPLE_URLS: tuple[str, ...] = (
     SIGMAHQ_RULE_PREFIX + "linux/process_creation/proc_creation_lnx_at_command.yml",
     SIGMAHQ_RULE_PREFIX + "linux/process_creation/proc_creation_lnx_base64_decode.yml",
@@ -118,7 +131,7 @@ def fetch_approved_url(
     url: str,
     *,
     timeout: int = 20,
-    max_bytes: int = 25 * 1024 * 1024,
+    max_bytes: int = 50 * 1024 * 1024,
 ) -> bytes:
     """Fetch bytes from an allowlisted HTTPS URL with a strict response size cap."""
     approved = validate_public_url(url)
@@ -295,9 +308,79 @@ def normalize_sigma_rule(
         "family": family,
         "cve_id": None,
         "group_id": f"sigma:{rule_id}",
+        "severity": level,
         "text": " ".join(text_parts),
         "label": label,
     }
+
+
+def extract_sigma_rules_from_tarball(
+    tar_bytes: bytes,
+    *,
+    limit: int = 300,
+) -> list[dict[str, Any]]:
+    """Extract and stratify Sigma YAML rules in memory without writing archive paths."""
+    if limit <= 0:
+        return []
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        level: [] for level in SIGMA_LEVEL_ORDER
+    }
+    seen_ids: set[str] = set()
+
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as archive:
+        members = sorted(
+            (m for m in archive.getmembers() if m.isfile()),
+            key=lambda m: m.name,
+        )
+        for member in members:
+            name = member.name
+            if (
+                name.startswith("/")
+                or "\\" in name
+                or any(part == ".." for part in name.split("/"))
+                or "/rules/" not in name
+                or not name.endswith((".yml", ".yaml"))
+                or member.size > _MAX_SIGMA_RULE_BYTES
+            ):
+                continue
+
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            raw_text = handle.read(_MAX_SIGMA_RULE_BYTES + 1).decode(
+                "utf-8", errors="replace"
+            )
+            parsed = parse_sigma_yaml_minimal(raw_text)
+            if not str(parsed.get("id", "")).strip():
+                rel_path = name.split("/rules/", 1)[1]
+                parsed["id"] = _slug(rel_path)
+
+            normalized = normalize_sigma_rule(parsed, source="sigmahq")
+            gid = normalized["group_id"]
+            if gid in seen_ids:
+                continue
+            seen_ids.add(gid)
+
+            level = str(normalized.get("severity", "medium")).lower()
+            bucket_key = level if level in buckets else "medium"
+            buckets[bucket_key].append(normalized)
+
+    selected: list[dict[str, Any]] = []
+    cursors = dict.fromkeys(SIGMA_LEVEL_ORDER, 0)
+    while len(selected) < limit:
+        added_this_round = False
+        for level in SIGMA_LEVEL_ORDER:
+            idx = cursors[level]
+            if idx < len(buckets[level]):
+                selected.append(buckets[level][idx])
+                cursors[level] = idx + 1
+                added_this_round = True
+                if len(selected) >= limit:
+                    break
+        if not added_this_round:
+            break
+    return selected
 
 
 def build_synthetic_fallback_records(count_per_class: int = 12) -> list[dict[str, Any]]:
@@ -377,9 +460,10 @@ def fetch_and_normalize(
     *,
     raw_dir: Path = Path("data/raw_open"),
     output_path: Path = Path("data/raw_open/open_defensive.jsonl"),
-    kev_limit: int = 50,
-    sigma_limit: int = 20,
+    kev_limit: int = 300,
+    sigma_limit: int = 300,
     sigma_urls: Sequence[str] = DEFAULT_SIGMA_SAMPLE_URLS,
+    use_sigma_tarball: bool = True,
     synthetic_fallback: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch approved public defensive data (or synthetic fallback) into JSONL."""
@@ -397,15 +481,23 @@ def fetch_and_normalize(
         kev_payload = json.loads(kev_bytes.decode("utf-8"))
         records.extend(normalize_cisa_kev(kev_payload, limit=kev_limit))
 
-        sigma_dir = raw_dir / "sigmahq"
-        sigma_dir.mkdir(parents=True, exist_ok=True)
-        for idx, rule_url in enumerate(sigma_urls[: max(0, sigma_limit)]):
-            rule_bytes = fetch_approved_url(rule_url)
-            rule_name = Path(urllib.parse.urlparse(rule_url).path).name
-            (sigma_dir / f"{idx:02d}_{rule_name}").write_bytes(rule_bytes)
-            parsed_rule = parse_sigma_yaml_minimal(rule_bytes.decode("utf-8"))
-            records.append(normalize_sigma_rule(parsed_rule, source="sigmahq"))
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if use_sigma_tarball:
+            tar_bytes = fetch_approved_url(SIGMAHQ_TARBALL_URL)
+            tar_path = raw_dir / "sigmahq_master.tar.gz"
+            tar_path.write_bytes(tar_bytes)
+            records.extend(
+                extract_sigma_rules_from_tarball(tar_bytes, limit=sigma_limit)
+            )
+        else:
+            sigma_dir = raw_dir / "sigmahq"
+            sigma_dir.mkdir(parents=True, exist_ok=True)
+            for idx, rule_url in enumerate(sigma_urls[: max(0, sigma_limit)]):
+                rule_bytes = fetch_approved_url(rule_url)
+                rule_name = Path(urllib.parse.urlparse(rule_url).path).name
+                (sigma_dir / f"{idx:02d}_{rule_name}").write_bytes(rule_bytes)
+                parsed_rule = parse_sigma_yaml_minimal(rule_bytes.decode("utf-8"))
+                records.append(normalize_sigma_rule(parsed_rule, source="sigmahq"))
+    except (urllib.error.URLError, TimeoutError, OSError, tarfile.TarError) as exc:
         raise RuntimeError(
             f"Public open-data fetch failed ({exc}). "
             "Re-run with --synthetic-fallback for offline testing."
@@ -437,14 +529,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--kev-limit",
         type=int,
-        default=50,
-        help="Maximum CISA KEV entries to normalize (default: 50)",
+        default=300,
+        help="Maximum CISA KEV entries to normalize (default: 300)",
     )
     parser.add_argument(
         "--sigma-limit",
         type=int,
-        default=20,
-        help="Maximum SigmaHQ sample rules to fetch (default: 20)",
+        default=300,
+        help="Maximum SigmaHQ sample rules to extract/fetch (default: 300)",
+    )
+    parser.add_argument(
+        "--sigma-per-file",
+        action="store_true",
+        help="Fetch individual SigmaHQ sample URLs instead of the master tarball",
     )
     parser.add_argument(
         "--synthetic-fallback",
@@ -471,6 +568,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_path=args.output,
         kev_limit=args.kev_limit,
         sigma_limit=args.sigma_limit,
+        use_sigma_tarball=not args.sigma_per_file,
         synthetic_fallback=args.synthetic_fallback,
     )
     sys.stdout.write(f"Wrote {len(records)} normalized records to {args.output}\n")

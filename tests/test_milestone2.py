@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,9 @@ from data.build_splits import build_grouped_splits, write_splits
 from data.fetch_open_data import (
     CISA_KEV_URL,
     SIGMAHQ_RULE_PREFIX,
+    SIGMAHQ_TARBALL_URL,
     build_synthetic_fallback_records,
+    extract_sigma_rules_from_tarball,
     fetch_approved_url,
     normalize_cisa_kev,
     normalize_sigma_rule,
@@ -38,6 +42,7 @@ def test_allowlist_accepts_approved_public_urls() -> None:
         + "linux/process_creation/proc_creation_lnx_at_command.yml"
     )
     assert validate_public_url(CISA_KEV_URL) == CISA_KEV_URL
+    assert validate_public_url(SIGMAHQ_TARBALL_URL) == SIGMAHQ_TARBALL_URL
     assert validate_public_url(sigma_url) == sigma_url
 
 
@@ -48,6 +53,7 @@ def test_allowlist_accepts_approved_public_urls() -> None:
         "file:///etc/passwd",
         "https://example.invalid/feed.json",
         "https://raw.githubusercontent.com/other-org/other-repo/main/rule.yml",
+        "https://codeload.github.com/other-org/other-repo/tar.gz/refs/heads/master",
         "https://user:pass@www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
         SIGMAHQ_RULE_PREFIX + "../../secret.yml",
         SIGMAHQ_RULE_PREFIX + "%2e%2e/secret.yml",
@@ -215,3 +221,48 @@ def test_compute_classification_metrics_exact_values() -> None:
     assert metrics["per_class"]["routine_benign"]["precision"] == pytest.approx(
         2 / 3, rel=1e-5
     )
+
+
+def test_extract_sigma_rules_from_tarball_all_levels_and_safety() -> None:
+    levels = ("informational", "low", "medium", "high", "critical")
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for idx, level in enumerate(levels):
+            yaml_bytes = (
+                f"title: Synthetic {level} rule\n"
+                f"id: 00000000-0000-0000-0000-00000000000{idx}\n"
+                f"description: Synthetic lab detection rule at {level} level.\n"
+                f"level: {level}\n"
+                "logsource:\n"
+                "    product: linux\n"
+                "    category: process_creation\n"
+            ).encode()
+            info = tarfile.TarInfo(
+                name=f"sigma-master/rules/linux/process_creation/rule_{level}.yml"
+            )
+            info.size = len(yaml_bytes)
+            archive.addfile(info, io.BytesIO(yaml_bytes))
+
+        traversal_bytes = b"title: Should skip\nid: bad-traversal\nlevel: high\n"
+        bad_info = tarfile.TarInfo(name="../outside.yml")
+        bad_info.size = len(traversal_bytes)
+        archive.addfile(bad_info, io.BytesIO(traversal_bytes))
+
+        readme_bytes = b"# Not a Sigma rule\n"
+        readme_info = tarfile.TarInfo(name="sigma-master/README.md")
+        readme_info.size = len(readme_bytes)
+        archive.addfile(readme_info, io.BytesIO(readme_bytes))
+
+    extracted = extract_sigma_rules_from_tarball(buffer.getvalue(), limit=10)
+    assert len(extracted) == 5
+    for row in extracted:
+        assert REQUIRED_DATA_KEYS.issubset(row)
+        assert row["source"] == "sigmahq"
+        assert row["cve_id"] is None
+
+    assert {row["severity"] for row in extracted} == set(levels)
+    high_count = sum(1 for row in extracted if row["label"] == "high_priority_alert")
+    benign_count = sum(1 for row in extracted if row["label"] == "routine_benign")
+    assert high_count == 2
+    assert benign_count == 3
+
