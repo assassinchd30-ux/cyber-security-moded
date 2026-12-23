@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestones 1–6 establish deterministic local foundations and offline governance for defensive telemetry normalization, DuckDB entity correlation, static slicing, grouped dataset splitting, Rev C control gates, the SQLite durable trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, and an end-to-end offline runner (**84/84 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–7 establish deterministic local foundations, offline Rev C governance, the SQLite durable trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, an end-to-end offline runner, and a hard same-format OCSF + prompt-injection evaluation benchmark (**90/90 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -36,10 +36,12 @@ Milestones 1–6 establish deterministic local foundations and offline governanc
 │   └── tier3_roles.py              # Read-only, zero-tool Tier-3 roles (Tracer/Patcher/Critic/RuleWriter)
 ├── pipeline/
 │   └── offline_runner.py           # End-to-end v10.2 (Rev C) offline lab pipeline runner
+├── evals/
+│   └── hard_soc_benchmark.py       # Same-format OCSF + prompt-injection resistance evaluator
 ├── colab/
 │   ├── train_l1_guardrail.py       # Layer 1 ModernBERT-large L4 (bf16, no FP8) trainer
 │   └── train_l2_triage_a100.py     # Layer 2 SOC triage QLoRA trainer (bf16 + 4-bit, no FP8)
-└── tests/                          # Synthetic unit, red-team, and E2E suite (84/84 passing)
+└── tests/                          # Synthetic unit, red-team, E2E, and eval suite (90/90 passing)
 ```
 
 ## Verified Lab Results
@@ -50,8 +52,9 @@ Evaluated strictly on held-out, zero-overlap `locked_test` (`n=60`: 47 `high_pri
 |---|---|---:|---:|---:|---|---:|---|
 | CPU Dry-Run Baseline | Local CPU (Naive Bayes) | `0.7333` | `0.7070` | `0.7568` | `[[31, 16], [0, 13]]` | `16` | Pipeline check only |
 | **L1 Guardrail (`ModernBERT-large`)** | **Colab `NVIDIA L4` (`bf16`, no FP8)** | **`0.9667`** | **`0.9479`** | **`0.9656`** | **`[[47, 0], [2, 11]]`** | **`0`** | Epoch 1 best `val` loss; `4m 30s` session (`270s`); `128.03` CU balance remaining; `0` active runtimes |
+| **L2 Triage (`Qwen/Qwen3-8B`, L4 Smoke Run)** | **Colab `NVIDIA L4` (`bf16` + 4-bit NF4 QLoRA, no FP8, `enable_thinking=False`)** | **`1.0000`** | **`1.0000`** | **`1.0000`** | **`[[47, 0], [0, 13]]`** | **`0`** | `60/60` valid JSON (`1.0000` schema/escalate/source match); `1` epoch, `max_seq_len=1024`; **`0.72` CU spent** (`127.31` CU remaining); `0` active runtimes |
 
-> **Caveat:** This is a strictly **public CISA KEV + SigmaHQ smoke benchmark** (`600` rows, `locked_test n=60`), **not production proof**. It is not cleared for live SOC deployment without representative validation, independent security review, and hardening.
+> **Caveat:** Clean public CISA KEV + SigmaHQ smoke splits (`600` rows, `locked_test n=60`) allow **source-format shortcuts** (e.g., advisory structure vs. YAML rule metadata), so the L1 and L2 smoke scores above are **NOT production proof** and do not establish robustness against realistic same-format telemetry or prompt injection. Use `evals/hard_soc_benchmark.py` for same-format OCSF + prompt-injection resistance evaluation. This repo is not cleared for live SOC deployment without representative validation, independent security review, and hardening.
 
 ## CLI Usage (Local)
 
@@ -70,11 +73,14 @@ python3 -m analysis.static_slice --input semgrep.json --repo-root . --output sli
 
 # 5. Run the end-to-end v10.2 Rev C offline synthetic demo
 python3 -m pipeline.offline_runner --demo
+
+# 6. Run the hard same-format OCSF + prompt-injection dry-run benchmark
+python3 -m evals.hard_soc_benchmark --dry-run --output logs/hard_soc_eval/dry_run_report.json
 ```
 
 ## Local Verification
 
-Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **84/84 tests passing**):
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **90/90 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile
