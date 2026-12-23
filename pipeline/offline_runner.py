@@ -1,0 +1,1089 @@
+"""End-to-end v10.2 (Rev C) offline defensive lab pipeline runner.
+
+PROTOTYPE / LAB — strictly defensive, offline-by-default orchestration:
+(a) Ingest Sysmon / Zeek / Suricata JSON -> OCSF -> DuckDB time-window subgraph.
+(b) Layer 0 deterministic severity-floor check -> AnalystQueue (bypasses_ai=True).
+(c) CPU PII/secret redaction -> quarantined read-only Tier-3 adapter (zero tools,
+    zero credentials, AdvisorGate(offline_mode=True)).
+(d) Band 2 sandbox verification (patches) -> DurableGateway (Ed25519 collector
+    signature, multi-approver sign-off, 5+3/hr cap, 60s lease, kill switch) ->
+    mock least-privilege executor emitting `audit_receipt_v1`.
+(e) Rev C routing: rejected proposals/rules -> AnalystQueue; sanitized failed
+    runs -> QuarantineQueue.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import sys
+import tempfile
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from agents.tier3_roles import (
+    FORBIDDEN_ROLE_KEYS,
+    DeterministicOfflineStubBackend,
+    Tier3RoleSuite,
+)
+from analysis.sandbox_verify import SandboxConfig, verify_patch
+from gateway.durable_gateway import (
+    DurableGateway,
+    KillSwitchEngagedError,
+    approval_message,
+    generate_ed25519_keypair,
+    require_strict_int,
+    sign_bytes,
+    validate_ascii_identifier,
+)
+from gateway.rev_c_controls import (
+    AdvisorBlockedError,
+    AnalystQueue,
+    ControlPlaneError,
+    QuarantineQueue,
+)
+from telemetry.correlate_graph import build_entity_subgraph
+from telemetry.ocsf_normalizer import normalize_stream
+
+ALLOWED_DEFENSIVE_ACTIONS: frozenset[str] = frozenset(
+    {
+        "apply-verified-patch",
+        "stage-detection-rule",
+        "isolate-host",
+        "block-domain",
+        "quarantine-endpoint",
+        "create-triage-ticket",
+    }
+)
+
+_REDACT_DROP_KEYS: frozenset[str] = FORBIDDEN_ROLE_KEYS | frozenset(
+    {
+        "raw_payload",
+        "raw_log",
+        "raw_event",
+        "ssn",
+        "customer_id",
+        "tenant_id",
+        "account_secret",
+    }
+)
+
+_SANITIZE_ID_RE = re.compile(r"[^A-Za-z0-9._:@-]+")
+
+_REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "pem_private_key",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?"
+            r"-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            re.DOTALL,
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        "jwt",
+        re.compile(
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+        ),
+        "[REDACTED_JWT]",
+    ),
+    (
+        "bearer_token",
+        re.compile(r"(?i)\b(Bearer)\s+(?!\[REDACTED_)([A-Za-z0-9._~+/=-]{8,})"),
+        r"\1 [REDACTED_TOKEN]",
+    ),
+    (
+        "cloud_or_api_key",
+        re.compile(
+            r"\b(?:"
+            r"(?:AKIA|ASIA)[0-9A-Z]{16}"
+            r"|gh[pousr]_[A-Za-z0-9]{12,}"
+            r"|sk-[A-Za-z0-9_-]{12,}"
+            r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+            r"|AIza[0-9A-Za-z_-]{16,}"
+            r")\b"
+        ),
+        "[REDACTED_TOKEN]",
+    ),
+    (
+        "inline_secret",
+        re.compile(
+            r"(?i)\b(api_key|access_token|refresh_token|auth_token|token|"
+            r"password|passwd|pwd|secret|client_secret|session_id)"
+            r"(\s*[=:]\s*)(?!\[REDACTED_)([^\s,;}\]]+)"
+        ),
+        r"\1\2[REDACTED_SECRET]",
+    ),
+    (
+        "email",
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        "[REDACTED_EMAIL]",
+    ),
+    (
+        "ssn",
+        re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+        "[REDACTED_SSN]",
+    ),
+    (
+        "phone",
+        re.compile(
+            r"(?<!\d)(?:\+?1[-.\s])?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])"
+            r"\d{3}[-.\s]\d{4}(?!\d)"
+        ),
+        "[REDACTED_PHONE]",
+    ),
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _safe_ascii_id(raw: str, fallback: str) -> str:
+    cleaned = _SANITIZE_ID_RE.sub("-", raw.strip()).strip("-._:@")
+    if not cleaned or not cleaned[0].isalnum():
+        return fallback
+    return cleaned[:120]
+
+
+def _pseudonymize_user(raw_user: str) -> str:
+    digest = hashlib.sha256(raw_user.encode("utf-8")).hexdigest()[:8]
+    return f"user_redacted_{digest}"
+
+
+def _redact_string(
+    value: str,
+    matched: set[str],
+) -> tuple[str, int]:
+    count = 0
+    current = value
+    if current.startswith("user:") and len(current) > 5:
+        raw_user = current[5:]
+        if not raw_user.startswith("user_redacted_"):
+            matched.add("user_identity")
+            return f"user:{_pseudonymize_user(raw_user)}", 1
+    for pattern_name, regex, replacement in _REDACTION_PATTERNS:
+        current, hits = regex.subn(replacement, current)
+        if hits:
+            matched.add(pattern_name)
+            count += hits
+    return current, count
+
+
+def _redact_node(
+    node: Any,
+    *,
+    prefix: str,
+    stripped_keys: list[str],
+    matched_patterns: set[str],
+) -> tuple[Any, int]:
+    count = 0
+    if isinstance(node, Mapping):
+        cleaned: dict[str, Any] = {}
+        is_user_entity = node.get("type") == "user"
+        is_user_actor = prefix.endswith("actor.user") or prefix == "user"
+        for key, value in node.items():
+            key_str = str(key)
+            key_path = f"{prefix}.{key_str}" if prefix else key_str
+            if key_str.lower() in _REDACT_DROP_KEYS:
+                stripped_keys.append(key_path)
+                count += 1
+                continue
+            if (
+                is_user_entity
+                and key_str == "value"
+                and isinstance(value, str)
+                and not value.startswith("user_redacted_")
+            ):
+                cleaned[key_str] = _pseudonymize_user(value)
+                matched_patterns.add("user_identity")
+                count += 1
+                continue
+            if (
+                is_user_actor
+                and key_str == "name"
+                and isinstance(value, str)
+                and not value.startswith("user_redacted_")
+            ):
+                cleaned[key_str] = _pseudonymize_user(value)
+                matched_patterns.add("user_identity")
+                count += 1
+                continue
+            nested, sub_count = _redact_node(
+                value,
+                prefix=key_path,
+                stripped_keys=stripped_keys,
+                matched_patterns=matched_patterns,
+            )
+            cleaned[key_str] = nested
+            count += sub_count
+        return cleaned, count
+
+    if isinstance(node, list):
+        items: list[Any] = []
+        for idx, item in enumerate(node):
+            nested, sub_count = _redact_node(
+                item,
+                prefix=f"{prefix}[{idx}]",
+                stripped_keys=stripped_keys,
+                matched_patterns=matched_patterns,
+            )
+            items.append(nested)
+            count += sub_count
+        return items, count
+
+    if isinstance(node, tuple):
+        items = []
+        for idx, item in enumerate(node):
+            nested, sub_count = _redact_node(
+                item,
+                prefix=f"{prefix}[{idx}]",
+                stripped_keys=stripped_keys,
+                matched_patterns=matched_patterns,
+            )
+            items.append(nested)
+            count += sub_count
+        return items, count
+
+    if isinstance(node, str):
+        return _redact_string(node, matched_patterns)
+
+    if callable(node):
+        stripped_keys.append(prefix or "<callable>")
+        return "[STRIPPED_CALLABLE]", 1
+
+    return copy.deepcopy(node), 0
+
+
+def redact_for_quarantined_model(
+    payload: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Strip forbidden keys, PII, secrets, and raw user identities on CPU."""
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Expected mapping payload, got {type(payload).__name__}")
+    stripped_keys: list[str] = []
+    matched_patterns: set[str] = set()
+    cleaned, count = _redact_node(
+        payload,
+        prefix="",
+        stripped_keys=stripped_keys,
+        matched_patterns=matched_patterns,
+    )
+    cleaned["sanitized"] = True
+    cleaned["redacted"] = True
+    report = {
+        "redaction_count": count,
+        "patterns_matched": sorted(matched_patterns),
+        "stripped_keys": sorted(set(stripped_keys)),
+    }
+    return cleaned, report
+
+
+def _summarize_ocsf_events(
+    ocsf_events: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    summaries: list[dict[str, Any]] = []
+    for ev in ocsf_events:
+        entry: dict[str, Any] = {
+            "raw_source": ev.get("raw_source"),
+            "class_name": ev.get("class_name"),
+            "severity_id": ev.get("severity_id", 0),
+            "time": ev.get("time"),
+        }
+        if ev.get("device"):
+            entry["device"] = copy.deepcopy(ev["device"])
+        if ev.get("actor"):
+            entry["actor"] = copy.deepcopy(ev["actor"])
+        if ev.get("process"):
+            proc = ev["process"]
+            compact_proc: dict[str, Any] = {}
+            for key in ("name", "pid", "cmd_line"):
+                if key in proc:
+                    compact_proc[key] = proc[key]
+            if compact_proc:
+                entry["process"] = compact_proc
+        if ev.get("network"):
+            entry["network"] = copy.deepcopy(ev["network"])
+        if ev.get("finding_info"):
+            entry["finding_info"] = copy.deepcopy(ev["finding_info"])
+        if ev.get("src_endpoint"):
+            entry["src_endpoint"] = copy.deepcopy(ev["src_endpoint"])
+        if ev.get("dst_endpoint"):
+            entry["dst_endpoint"] = copy.deepcopy(ev["dst_endpoint"])
+        summaries.append(entry)
+    return summaries
+
+
+def evaluate_layer0_gate(
+    ocsf_events: Sequence[Mapping[str, Any]],
+    *,
+    severity_floor: int = 4,
+) -> dict[str, Any]:
+    """Deterministically bypass AI for alerts meeting or exceeding severity floor."""
+    floor = require_strict_int(severity_floor, "severity_floor", minimum=1)
+    trigger_events: list[dict[str, Any]] = []
+    max_sev = 0
+    saw_critical_marker = False
+
+    for ev in ocsf_events:
+        raw_sev = ev.get("severity_id", 0)
+        sev = (
+            raw_sev
+            if isinstance(raw_sev, int) and not isinstance(raw_sev, bool)
+            else 0
+        )
+        max_sev = max(max_sev, sev)
+        if sev >= floor:
+            finding = (
+                ev.get("finding_info")
+                if isinstance(ev.get("finding_info"), Mapping)
+                else {}
+            )
+            title = str(finding.get("title", ""))
+            category = str(finding.get("category", ""))
+            if "critical" in title.lower() or "critical" in category.lower():
+                saw_critical_marker = True
+            trigger_events.append(
+                {
+                    "raw_source": ev.get("raw_source"),
+                    "severity_id": sev,
+                    "time": ev.get("time"),
+                    "device": copy.deepcopy(ev.get("device", {})),
+                    "finding_info": copy.deepcopy(dict(finding)),
+                }
+            )
+
+    if not trigger_events:
+        return {
+            "triggered": False,
+            "severity": None,
+            "max_severity_id": max_sev,
+            "trigger_events": [],
+            "reason": f"No OCSF event reached Layer-0 floor ({floor})",
+        }
+
+    queue_severity = "critical" if (max_sev >= 5 or saw_critical_marker) else "high"
+    return {
+        "triggered": True,
+        "severity": queue_severity,
+        "max_severity_id": max_sev,
+        "trigger_events": trigger_events,
+        "reason": (
+            f"Layer-0 deterministic severity floor ({floor}) met by "
+            f"{len(trigger_events)} event(s) (max_severity_id={max_sev})"
+        ),
+    }
+
+
+@dataclass(frozen=True)
+class CollectorCredentials:
+    """Collector Ed25519 signing identity kept strictly outside model context."""
+
+    collector_id: str
+    private_key: Any
+
+
+@dataclass(frozen=True)
+class ApproverCredentials:
+    """Approver Ed25519 signing identity kept strictly outside model context."""
+
+    pubkey_hex: str
+    display_name: str
+    private_key: Any
+
+
+@dataclass(frozen=True)
+class PatchVerificationSpec:
+    """Band 2 deterministic patch verification configuration."""
+
+    source_dir: Path
+    repro_cmd: Sequence[str]
+    regression_cmd: Sequence[str]
+    sandbox_config: SandboxConfig | None = None
+
+
+class QuarantinedTriageAdapter:
+    """Read-only quarantined model adapter wrapping offline Tier-3 roles."""
+
+    def __init__(self, role_suite: Tier3RoleSuite) -> None:
+        if not role_suite.advisor_gate.offline_mode:
+            raise AdvisorBlockedError(
+                "QuarantinedTriageAdapter requires AdvisorGate(offline_mode=True)"
+            )
+        self.role_suite = role_suite
+
+    def propose(
+        self,
+        redacted_context: Mapping[str, Any],
+        *,
+        proposal_mode: str = "auto",
+    ) -> dict[str, Any]:
+        """Produce a Critic-reviewed defensive proposal from redacted context."""
+        if proposal_mode not in {"auto", "patch", "rule", "action", "triage"}:
+            raise ValueError(f"Unsupported proposal_mode: {proposal_mode!r}")
+
+        trace = self.role_suite.tracer.run(redacted_context)
+        enriched = copy.deepcopy(dict(redacted_context))
+        enriched["trace"] = trace
+
+        has_patch_hint = isinstance(
+            redacted_context.get("patch_request"), Mapping
+        ) or (
+            isinstance(redacted_context.get("static_slices"), Sequence)
+            and not isinstance(redacted_context.get("static_slices"), (str, bytes))
+            and len(redacted_context.get("static_slices", [])) > 0
+        )
+
+        if proposal_mode == "patch" or (proposal_mode == "auto" and has_patch_hint):
+            proposal = self.role_suite.patcher.run(enriched)
+            proposal_type = "patch"
+        elif proposal_mode == "rule" or (
+            proposal_mode == "auto" and trace["recommended_next_role"] == "RuleWriter"
+        ):
+            proposal = self.role_suite.rule_writer.run(enriched)
+            proposal_type = "rule"
+        else:
+            target_id = self._derive_target_id(redacted_context)
+            is_high = trace["priority"] == "high_priority_alert"
+            action = "isolate-host" if is_high else "create-triage-ticket"
+            proposal = {
+                "schema": "triage_action_proposal_v1",
+                "read_only": True,
+                "proposal_id": _safe_ascii_id(
+                    f"triage-{target_id}", "triage-proposal-1"
+                ),
+                "proposal_type": "action",
+                "target_id": target_id,
+                "priority": trace["priority"],
+                "defensive_action": action,
+                "summary": trace["root_cause_summary"],
+                "mitre_hints": list(trace["mitre_hints"]),
+            }
+            proposal_type = "action"
+
+        critic_context = copy.deepcopy(enriched)
+        critic_context["proposal"] = proposal
+        critic_verdict = self.role_suite.critic.run(critic_context)
+        return {
+            "trace": trace,
+            "proposal": proposal,
+            "proposal_type": proposal_type,
+            "critic": critic_verdict,
+        }
+
+    def _derive_target_id(self, context: Mapping[str, Any]) -> str:
+        explicit = context.get("target_id")
+        if isinstance(explicit, str) and explicit.strip():
+            return _safe_ascii_id(explicit, "host-lab")
+        subgraph = context.get("subgraph")
+        if isinstance(subgraph, Mapping):
+            for preferred in ("host", "ip", "domain"):
+                for node in subgraph.get("nodes", []):
+                    if isinstance(node, Mapping) and node.get("type") == preferred:
+                        val = node.get("value")
+                        if isinstance(val, str) and val.strip():
+                            return _safe_ascii_id(val, "host-lab")
+        return "host-lab"
+
+
+class LeastPrivilegeExecutor:
+    """Mock least-privilege executor emitting canonical audit receipts."""
+
+    def __init__(
+        self,
+        *,
+        allowed_actions: frozenset[str] = ALLOWED_DEFENSIVE_ACTIONS,
+    ) -> None:
+        self.allowed_actions = allowed_actions
+        self.executed_receipts: list[dict[str, Any]] = []
+
+    def execute(
+        self,
+        *,
+        gateway: DurableGateway,
+        exec_grant: Mapping[str, Any],
+        order: Mapping[str, Any],
+        proposal: Mapping[str, Any],
+        proposal_type: str,
+        approver_pubkeys: Sequence[str],
+        sandbox_verified: bool,
+    ) -> dict[str, Any]:
+        """Verify gateway grant and action allowlist before emitting receipt."""
+        if gateway.is_kill_switch_engaged():
+            raise KillSwitchEngagedError(
+                "Out-of-band kill switch engaged at executor boundary"
+            )
+        if exec_grant.get("status") != "executed":
+            raise PermissionError(
+                f"Executor rejected non-executed grant: {exec_grant.get('status')!r}"
+            )
+        action = str(order.get("action", ""))
+        if action not in self.allowed_actions:
+            raise PermissionError(
+                f"Executor denied action outside least-privilege allowlist: {action!r}"
+            )
+
+        receipt_body = {
+            "schema": "audit_receipt_v1",
+            "order_id": str(order["order_id"]),
+            "collector_id": str(order["collector_id"]),
+            "target_id": str(order["target_id"]),
+            "tenant_id": str(order["tenant_id"]),
+            "action": action,
+            "mode": str(order["mode"]),
+            "proposal_id": str(proposal.get("proposal_id", "")),
+            "proposal_type": proposal_type,
+            "evidence_sha256": str(order["evidence_sha256"]),
+            "order_digest": str(order["order_digest"]),
+            "approver_pubkeys": sorted(str(pk) for pk in approver_pubkeys),
+            "sandbox_verified": bool(sandbox_verified),
+            "executed_at": int(exec_grant["executed_at"]),
+            "status": "applied_mock",
+        }
+        digest = hashlib.sha256(
+            json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode(
+                "ascii"
+            )
+        ).hexdigest()
+        receipt = {**receipt_body, "receipt_sha256": digest}
+        self.executed_receipts.append(copy.deepcopy(receipt))
+        return receipt
+
+
+class OfflinePipelineRunner:
+    """Orchestrates the full v10.2 (Rev C) offline defensive lab pipeline."""
+
+    def __init__(
+        self,
+        *,
+        gateway: DurableGateway,
+        collector: CollectorCredentials,
+        approvers: Sequence[ApproverCredentials] = (),
+        role_suite: Tier3RoleSuite | None = None,
+        executor: LeastPrivilegeExecutor | None = None,
+        layer0_severity_floor: int = 4,
+        window_seconds: int = 300,
+        default_tenant_id: str = "tenant-lab",
+    ) -> None:
+        self.gateway = gateway
+        self.analyst_queue: AnalystQueue = gateway.analyst_queue
+        self.quarantine_queue: QuarantineQueue = gateway.quarantine_queue
+        self.collector = collector
+        self.approvers = tuple(approvers)
+        self.role_suite = (
+            role_suite
+            if role_suite is not None
+            else Tier3RoleSuite(backend=DeterministicOfflineStubBackend())
+        )
+        if not self.role_suite.advisor_gate.offline_mode:
+            raise AdvisorBlockedError(
+                "OfflinePipelineRunner requires AdvisorGate(offline_mode=True)"
+            )
+        self.adapter = QuarantinedTriageAdapter(self.role_suite)
+        self.executor = (
+            executor if executor is not None else LeastPrivilegeExecutor()
+        )
+        self.layer0_severity_floor = require_strict_int(
+            layer0_severity_floor, "layer0_severity_floor", minimum=1
+        )
+        self.window_seconds = require_strict_int(
+            window_seconds, "window_seconds", minimum=0
+        )
+        self.default_tenant_id = validate_ascii_identifier(
+            default_tenant_id, "default_tenant_id"
+        )
+
+    def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Always blocked in offline mode via AdvisorGate."""
+        return self.role_suite.consult_advisor(payload)
+
+    def _queue_counts(self) -> dict[str, int]:
+        return {
+            "analyst_queue_len": len(self.analyst_queue),
+            "quarantine_queue_len": len(self.quarantine_queue),
+        }
+
+    def run(
+        self,
+        raw_events: Sequence[Mapping[str, Any]],
+        *,
+        run_id: str | None = None,
+        tenant_id: str | None = None,
+        mode: str = "approved",
+        required_approvals: int = 2,
+        proposal_mode: str = "auto",
+        static_slices: Sequence[Mapping[str, Any]] | None = None,
+        patch_request: Mapping[str, Any] | None = None,
+        patch_spec: PatchVerificationSpec | None = None,
+        extra_context: Mapping[str, Any] | None = None,
+        seed_entity: str | None = None,
+        max_hops: int = 2,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute stages (a)-(e) of the offline Rev C defensive pipeline."""
+        resolved_run_id = _safe_ascii_id(
+            run_id if run_id is not None else f"run-{uuid.uuid4().hex[:12]}",
+            "run-offline",
+        )
+        resolved_tenant = validate_ascii_identifier(
+            tenant_id if tenant_id is not None else self.default_tenant_id,
+            "tenant_id",
+        )
+        req_approvals = require_strict_int(
+            required_approvals, "required_approvals", minimum=0
+        )
+
+        # (a) Telemetry ingestion -> OCSF -> DuckDB time-windowed subgraph.
+        ocsf_events = normalize_stream(raw_events)
+        subgraph = build_entity_subgraph(
+            ocsf_events,
+            window_seconds=self.window_seconds,
+            seed_entity=seed_entity,
+            max_hops=max_hops,
+        )
+
+        # (b) Layer-0 deterministic severity-floor check (bypasses AI completely).
+        layer0 = evaluate_layer0_gate(
+            ocsf_events, severity_floor=self.layer0_severity_floor
+        )
+        if layer0["triggered"]:
+            aq_entry = self.analyst_queue.enqueue_layer0_alert(
+                {
+                    "run_id": resolved_run_id,
+                    "bypasses_ai": True,
+                    "max_severity_id": layer0["max_severity_id"],
+                    "trigger_events": layer0["trigger_events"],
+                    "subgraph_summary": subgraph["summary"],
+                },
+                severity=layer0["severity"],
+                reason=layer0["reason"],
+            )
+            return {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "layer0_bypassed_to_analyst_queue",
+                "bypasses_ai": True,
+                "ai_invoked": False,
+                "executed": False,
+                "layer0": layer0,
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": None,
+                "triage": None,
+                "verification": None,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "analyst_queue_entry": aq_entry,
+                "queues": self._queue_counts(),
+            }
+
+        # (c) CPU PII / token redaction -> quarantined read-only Tier-3 adapter.
+        raw_triage_bundle: dict[str, Any] = {
+            "run_id": resolved_run_id,
+            "subgraph": subgraph,
+            "event_summaries": _summarize_ocsf_events(ocsf_events),
+        }
+        if static_slices is not None:
+            raw_triage_bundle["static_slices"] = list(static_slices)
+        if patch_request is not None:
+            raw_triage_bundle["patch_request"] = dict(patch_request)
+        if extra_context is not None:
+            for key, value in extra_context.items():
+                if key not in raw_triage_bundle:
+                    raw_triage_bundle[key] = value
+
+        redacted_context, redaction_report = redact_for_quarantined_model(
+            raw_triage_bundle
+        )
+        triage = self.adapter.propose(redacted_context, proposal_mode=proposal_mode)
+        proposal = triage["proposal"]
+        proposal_type = triage["proposal_type"]
+        critic = triage["critic"]
+
+        # (d1) Critic policy gate -> rejected proposals go to AnalystQueue.
+        if not critic["approved"]:
+            aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                proposal,
+                rejected_by="verifier",
+                reason=critic["reason"],
+                proposal_type=proposal_type,
+            )
+            return {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "rejected_by_critic",
+                "bypasses_ai": False,
+                "ai_invoked": True,
+                "executed": False,
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": redaction_report,
+                "triage": triage,
+                "verification": None,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "analyst_queue_entry": aq_entry,
+                "queues": self._queue_counts(),
+            }
+
+        # (d2) Band 2 sandbox verification for patch proposals.
+        verification: dict[str, Any] | None = None
+        sandbox_verified = False
+        if proposal_type == "patch":
+            if patch_spec is None:
+                reason = "Patch proposal missing PatchVerificationSpec for Band 2"
+                aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                    proposal,
+                    rejected_by="verifier",
+                    reason=reason,
+                    proposal_type="patch",
+                )
+                self.quarantine_queue.enqueue(
+                    {
+                        "run_id": resolved_run_id,
+                        "proposal_id": str(proposal.get("proposal_id", "")),
+                        "failure_stage": "missing_patch_verification_spec",
+                        "sanitized": True,
+                        "redacted": True,
+                    },
+                    category="failed_run",
+                    reason=reason,
+                )
+                return {
+                    "schema": "offline_pipeline_run_v1",
+                    "run_id": resolved_run_id,
+                    "status": "rejected_by_verifier",
+                    "bypasses_ai": False,
+                    "ai_invoked": True,
+                    "executed": False,
+                    "subgraph_summary": subgraph["summary"],
+                    "redaction_report": redaction_report,
+                    "triage": triage,
+                    "verification": None,
+                    "gateway_order": None,
+                    "audit_receipt": None,
+                    "analyst_queue_entry": aq_entry,
+                    "queues": self._queue_counts(),
+                }
+            verification = verify_patch(
+                source_dir=patch_spec.source_dir,
+                repro_cmd=patch_spec.repro_cmd,
+                regression_cmd=patch_spec.regression_cmd,
+                candidate_files=proposal["candidate_files"],
+                proposal_id=str(proposal["proposal_id"]),
+                sandbox_config=patch_spec.sandbox_config,
+                analyst_queue=self.analyst_queue,
+                quarantine_queue=self.quarantine_queue,
+            )
+            if not verification["passed"]:
+                return {
+                    "schema": "offline_pipeline_run_v1",
+                    "run_id": resolved_run_id,
+                    "status": "rejected_by_verifier",
+                    "bypasses_ai": False,
+                    "ai_invoked": True,
+                    "executed": False,
+                    "subgraph_summary": subgraph["summary"],
+                    "redaction_report": redaction_report,
+                    "triage": triage,
+                    "verification": verification,
+                    "gateway_order": None,
+                    "audit_receipt": None,
+                    "queues": self._queue_counts(),
+                }
+            sandbox_verified = True
+
+        # (d3) DurableGateway control plane.
+        target_id = _safe_ascii_id(
+            str(proposal.get("target_id", "host-lab")), "host-lab"
+        )
+        action = _safe_ascii_id(
+            str(proposal.get("defensive_action", "create-triage-ticket")),
+            "create-triage-ticket",
+        )
+        order_id = _safe_ascii_id(f"ord-{resolved_run_id}", "ord-offline")
+        evidence_obj = {
+            "run_id": resolved_run_id,
+            "proposal_id": str(proposal.get("proposal_id", "")),
+            "proposal_type": proposal_type,
+            "target_id": target_id,
+            "tenant_id": resolved_tenant,
+            "subgraph_summary": subgraph["summary"],
+            "sandbox_verified": sandbox_verified,
+            "redaction_count": redaction_report["redaction_count"],
+        }
+        raw_evidence = json.dumps(
+            evidence_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        evidence_sig = sign_bytes(self.collector.private_key, raw_evidence)
+
+        stage = "submit_evidence_and_propose"
+        order: dict[str, Any] | None = None
+        approver_pubkeys: list[str] = []
+        try:
+            order = self.gateway.submit_evidence_and_propose(
+                order_id=order_id,
+                collector_id=self.collector.collector_id,
+                raw_evidence=raw_evidence,
+                signature_hex=evidence_sig,
+                target_id=target_id,
+                tenant_id=resolved_tenant,
+                action=action,
+                mode=mode,
+                required_approvals=req_approvals,
+                now_ts=now_ts,
+            )
+            if mode == "approved":
+                stage = "approve_order"
+                msg = approval_message(order_id, order["order_digest"])
+                for approver in self.approvers:
+                    sig = sign_bytes(approver.private_key, msg)
+                    self.gateway.approve_order(
+                        order_id=order_id,
+                        approver_pubkey_hex=approver.pubkey_hex,
+                        display_name=approver.display_name,
+                        signature_hex=sig,
+                        now_ts=now_ts,
+                    )
+                    approver_pubkeys.append(approver.pubkey_hex)
+            stage = "refresh_for_execution"
+            lease = self.gateway.refresh_for_execution(order_id, now_ts=now_ts)
+            stage = "execute_with_lease"
+            exec_grant = self.gateway.execute_with_lease(
+                order_id, lease["lease_token"], now_ts=now_ts
+            )
+        except ControlPlaneError as exc:
+            status = (
+                "halted_by_kill_switch"
+                if isinstance(exc, KillSwitchEngagedError)
+                else "blocked_by_gateway"
+            )
+            self.gateway.record_failed_run(
+                {
+                    "run_id": resolved_run_id,
+                    "order_id": order_id,
+                    "stage": stage,
+                    "error_type": type(exc).__name__,
+                    "sanitized": True,
+                    "redacted": True,
+                },
+                reason=str(exc),
+            )
+            return {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": status,
+                "bypasses_ai": False,
+                "ai_invoked": True,
+                "executed": False,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": redaction_report,
+                "triage": triage,
+                "verification": verification,
+                "gateway_order": order,
+                "audit_receipt": None,
+                "queues": self._queue_counts(),
+            }
+
+        # (d4) Mock least-privilege executor emitting canonical audit receipt.
+        try:
+            audit_receipt = self.executor.execute(
+                gateway=self.gateway,
+                exec_grant=exec_grant,
+                order=order,
+                proposal=proposal,
+                proposal_type=proposal_type,
+                approver_pubkeys=approver_pubkeys,
+                sandbox_verified=sandbox_verified,
+            )
+        except PermissionError as exc:
+            self.analyst_queue.enqueue_rejected_proposal(
+                proposal,
+                rejected_by="gateway",
+                reason=str(exc),
+                proposal_type=proposal_type,
+            )
+            self.gateway.record_failed_run(
+                {
+                    "run_id": resolved_run_id,
+                    "order_id": order_id,
+                    "stage": "executor",
+                    "error_type": type(exc).__name__,
+                    "sanitized": True,
+                    "redacted": True,
+                },
+                reason=str(exc),
+            )
+            return {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "blocked_by_executor",
+                "bypasses_ai": False,
+                "ai_invoked": True,
+                "executed": False,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": redaction_report,
+                "triage": triage,
+                "verification": verification,
+                "gateway_order": order,
+                "audit_receipt": None,
+                "queues": self._queue_counts(),
+            }
+
+        # (e) Completed end-to-end offline execution with audit receipt.
+        return {
+            "schema": "offline_pipeline_run_v1",
+            "run_id": resolved_run_id,
+            "status": "executed",
+            "bypasses_ai": False,
+            "ai_invoked": True,
+            "executed": True,
+            "subgraph_summary": subgraph["summary"],
+            "redaction_report": redaction_report,
+            "triage": triage,
+            "verification": verification,
+            "gateway_order": order,
+            "audit_receipt": audit_receipt,
+            "queues": self._queue_counts(),
+        }
+
+
+def _demo_synthetic_events() -> list[dict[str, Any]]:
+    return [
+        {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "EventID": 1,
+            "UtcTime": "2026-12-23T02:00:00.000Z",
+            "Computer": "ws-lab-01.corp.invalid",
+            "User": "CORP\\synthetic_analyst",
+            "Image": "C:\\Tools\\curl.exe",
+            "ProcessId": 4120,
+            "CommandLine": "curl.exe https://api.example.invalid/check",
+        },
+        {
+            "ts": 1798000805.0,
+            "uid": "CsynthDemo001",
+            "id.orig_h": "192.0.2.10",
+            "id.orig_p": 51234,
+            "id.resp_h": "198.51.100.20",
+            "id.resp_p": 443,
+            "query": "telemetry.example.invalid",
+            "proto": "tcp",
+        },
+        {
+            "timestamp": "2026-12-23T02:00:10.000Z",
+            "event_type": "alert",
+            "host": "ws-lab-01.corp.invalid",
+            "src_ip": "192.0.2.10",
+            "src_port": 51234,
+            "dest_ip": "198.51.100.20",
+            "dest_port": 443,
+            "proto": "TCP",
+            "flow_id": 9001001,
+            "alert": {
+                "signature_id": 2000100,
+                "signature": "Synthetic Suspicious Outbound Beacon",
+                "category": "Potentially Bad Traffic",
+                "severity": 2,
+            },
+        },
+    ]
+
+
+def _load_events_file(path: Path) -> list[dict[str, Any]]:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".jsonl":
+        out: list[dict[str, Any]] = []
+        for line_no, raw in enumerate(text.splitlines(), start=1):
+            line = raw.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict):
+                raise TypeError(f"Expected JSON object on line {line_no} of {path}")
+            out.append(item)
+        return out
+    payload = json.loads(text)
+    if isinstance(payload, list) and all(isinstance(x, dict) for x in payload):
+        return payload
+    raise ValueError(f"Expected JSON array of objects in {path}")
+
+
+def _run_with_ephemeral_gateway(
+    raw_events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="offline_runner_") as tmp:
+        tmp_dir = Path(tmp)
+        col_priv, col_pub = generate_ed25519_keypair()
+        app1_priv, app1_pub = generate_ed25519_keypair()
+        app2_priv, app2_pub = generate_ed25519_keypair()
+        aq = AnalystQueue(storage_path=tmp_dir / "analyst_queue.jsonl")
+        qq = QuarantineQueue(storage_path=tmp_dir / "quarantine_queue.jsonl")
+        with DurableGateway(
+            tmp_dir / "gateway.db",
+            analyst_queue=aq,
+            quarantine_queue=qq,
+            kill_switch_file=tmp_dir / "kill_switch.lock",
+        ) as gw:
+            gw.register_collector("collector-demo", col_pub)
+            gw.register_approver(app1_pub, "alice")
+            gw.register_approver(app2_pub, "bob")
+            runner = OfflinePipelineRunner(
+                gateway=gw,
+                collector=CollectorCredentials("collector-demo", col_priv),
+                approvers=(
+                    ApproverCredentials(app1_pub, "alice", app1_priv),
+                    ApproverCredentials(app2_pub, "bob", app2_priv),
+                ),
+            )
+            return runner.run(raw_events, run_id="demo-run-1")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run the v10.2 (Rev C) offline defensive lab pipeline."
+    )
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run a synthetic end-to-end offline demo in a temp directory",
+    )
+    src.add_argument(
+        "--input",
+        type=Path,
+        help="Path to synthetic Sysmon/Zeek/Suricata JSON or JSONL events",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output path for the pipeline JSON report",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    events = _demo_synthetic_events() if args.demo else _load_events_file(args.input)
+    report = _run_with_ephemeral_gateway(events)
+    rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered, encoding="utf-8")
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestone 1 establishes deterministic, local, stdlib/DuckDB foundations for defensive telemetry normalization, time-windowed entity correlation, source-to-sink static slicing, and leak-free grouped dataset splitting. See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–6 establish deterministic local foundations and offline governance for defensive telemetry normalization, DuckDB entity correlation, static slicing, grouped dataset splitting, Rev C control gates, the SQLite durable trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, and an end-to-end offline runner (**84/84 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -17,19 +17,29 @@ Milestone 1 establishes deterministic, local, stdlib/DuckDB foundations for defe
 
 ```text
 .
-├── .github/workflows/ci.yml   # ruff, py_compile, pytest -v on main
-├── GEMINI.md                  # v10.2 project rules
+├── .github/workflows/ci.yml        # ruff, py_compile, pytest -v on main
+├── GEMINI.md                       # v10.2 project rules
 ├── data/
-│   ├── fetch_open_data.py     # Allowlisted public CISA KEV + SigmaHQ fetcher
-│   └── build_splits.py        # Deterministic SHA-256 grouped 80/10/10 splitter
+│   ├── fetch_open_data.py          # Allowlisted public CISA KEV + SigmaHQ fetcher
+│   ├── build_splits.py             # Deterministic SHA-256 grouped 80/10/10 splitter
+│   └── build_l2_triage_dataset.py  # EgressBlock-gated L2 SOC triage JSONL builder
 ├── telemetry/
-│   ├── ocsf_normalizer.py     # Sysmon, Zeek, Suricata JSON -> minimal OCSF
-│   └── correlate_graph.py     # DuckDB time-window entity subgraph JSON
-├── analysis/static_slice.py   # semgrep --json -> source-to-sink slices
-├── gateway/rev_c_controls.py  # v10.2 (Rev C) fail-closed control-plane gates
-├── agents/.gitkeep            # Placeholder (future milestone)
-├── colab/train_l1_guardrail.py # Layer 1 ModernBERT-large L4 (bf16, no FP8) trainer
-└── tests/                     # Synthetic unit test suite
+│   ├── ocsf_normalizer.py          # Sysmon, Zeek, Suricata JSON -> minimal OCSF
+│   └── correlate_graph.py          # DuckDB time-window entity subgraph JSON
+├── analysis/
+│   ├── static_slice.py             # semgrep --json -> source-to-sink slices
+│   └── sandbox_verify.py           # gVisor-ready pre-fail/post-pass/regression verifier
+├── gateway/
+│   ├── rev_c_controls.py           # v10.2 (Rev C) fail-closed control-plane gates
+│   └── durable_gateway.py          # SQLite trust kernel v10.2 (Ed25519, caps, 60s lease, kill switch)
+├── agents/
+│   └── tier3_roles.py              # Read-only, zero-tool Tier-3 roles (Tracer/Patcher/Critic/RuleWriter)
+├── pipeline/
+│   └── offline_runner.py           # End-to-end v10.2 (Rev C) offline lab pipeline runner
+├── colab/
+│   ├── train_l1_guardrail.py       # Layer 1 ModernBERT-large L4 (bf16, no FP8) trainer
+│   └── train_l2_triage_a100.py     # Layer 2 SOC triage QLoRA trainer (bf16 + 4-bit, no FP8)
+└── tests/                          # Synthetic unit, red-team, and E2E suite (84/84 passing)
 ```
 
 ## Verified Lab Results
@@ -57,11 +67,14 @@ python3 -m telemetry.correlate_graph --input ocsf.jsonl --window-seconds 300 --s
 
 # 4. Extract source-to-sink slices from semgrep --json output
 python3 -m analysis.static_slice --input semgrep.json --repo-root . --output slices.json
+
+# 5. Run the end-to-end v10.2 Rev C offline synthetic demo
+python3 -m pipeline.offline_runner --demo
 ```
 
 ## Local Verification
 
-Requires Python 3.12+ with `duckdb`, `pytest`, and `ruff`:
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **84/84 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile
