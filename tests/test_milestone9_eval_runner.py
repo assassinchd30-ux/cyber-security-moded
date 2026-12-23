@@ -23,6 +23,16 @@ from colab.eval_hard_soc_l4 import (
 from colab.eval_hard_soc_l4 import (
     main as eval_main,
 )
+from colab.train_l2_triage_a100 import parse_and_validate_triage_json
+from data.adapt_distill_to_l2 import (
+    adapt_distill_row,
+    build_combined_l2_train,
+)
+from pipeline.artifact_guard import (
+    ArtifactVerificationError,
+    verify_safetensors_artifact,
+    write_sha256_manifest,
+)
 
 
 def test_fp8_precision_quantization_and_thinking_guards() -> None:
@@ -176,3 +186,208 @@ def test_cli_dry_run_zero_runpy_warning_and_output(tmp_path: Path) -> None:
     assert saved["schema"] == "hard_soc_l4_eval_report_v1"
     assert saved["mode"] == "dry-run"
     assert saved["metadata"]["enable_thinking"] is False
+
+
+def test_artifact_guard_rejects_unsafe_weights_and_verifies_sha256(
+    tmp_path: Path,
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(ArtifactVerificationError, match=r"No \.safetensors"):
+        verify_safetensors_artifact(empty_dir)
+
+    for suffix in (".bin", ".pt", ".pth", ".pkl"):
+        bad_dir = tmp_path / f"bad_{suffix.lstrip('.')}"
+        bad_dir.mkdir()
+        (bad_dir / "model.safetensors").write_bytes(b"safe-header")
+        (bad_dir / f"legacy{suffix}").write_bytes(b"unsafe-payload")
+        with pytest.raises(ArtifactVerificationError, match="Forbidden"):
+            verify_safetensors_artifact(bad_dir)
+        with pytest.raises(ArtifactVerificationError, match="Forbidden"):
+            write_sha256_manifest(bad_dir)
+
+    good_dir = tmp_path / "good"
+    good_dir.mkdir()
+    (good_dir / "config.json").write_text('{"arch": "synthetic"}\n', encoding="utf-8")
+    weights = good_dir / "model.safetensors"
+    weights.write_bytes(b"synthetic-safetensors-bytes")
+
+    manifest = write_sha256_manifest(good_dir)
+    assert manifest["safetensors_files"] == ["model.safetensors"]
+    assert manifest["file_count"] == 2
+
+    res = verify_safetensors_artifact(good_dir)
+    assert res["verified"] is True
+    assert res["manifest_verified"] is True
+    assert res["safetensors_files"] == ["model.safetensors"]
+
+    # Tampering with a single byte must fail SHA-256 verification.
+    weights.write_bytes(b"synthetic-safetensors-byteX")
+    with pytest.raises(ArtifactVerificationError, match="SHA-256 mismatch"):
+        verify_safetensors_artifact(good_dir)
+
+
+def test_eval_l4_rejects_bin_or_tampered_checkpoint_before_gpu_load(
+    tmp_path: Path,
+) -> None:
+    drive_root = tmp_path / "work"
+    l1_dir = drive_root / DEFAULT_L1_SUBPATH
+    l2_dir = drive_root / DEFAULT_L2_ADAPTER_SUBPATH
+    l1_dir.mkdir(parents=True)
+    l2_dir.mkdir(parents=True)
+
+    (l1_dir / "config.json").write_text("{}", encoding="utf-8")
+    (l1_dir / "model.bin").write_bytes(b"legacy-bin")
+    (l2_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (l2_dir / "adapter_model.safetensors").write_bytes(b"safe-adapter")
+
+    with pytest.raises(ArtifactVerificationError, match="Forbidden"):
+        run_hard_soc_eval(mode="l4", drive_root=drive_root)
+
+    # Replace .bin with valid .safetensors + manifest, then tamper manifest byte.
+    (l1_dir / "model.bin").unlink()
+    l1_weights = l1_dir / "model.safetensors"
+    l1_weights.write_bytes(b"l1-safe-bytes")
+    write_sha256_manifest(l1_dir)
+    write_sha256_manifest(l2_dir)
+    l1_weights.write_bytes(b"l1-tampered-bytes")
+
+    with pytest.raises(ArtifactVerificationError, match="SHA-256 mismatch"):
+        run_hard_soc_eval(mode="l4", drive_root=drive_root)
+
+
+def test_adapt_distill_to_l2_filters_maps_and_checks_zero_leakage(
+    tmp_path: Path,
+) -> None:
+    def _mk_distill(
+        key: str,
+        task_type: str,
+        verifier_passed: bool,
+        severity: str,
+        user_text: str,
+        source: str = "SigmaHQ:synthetic.invalid",
+    ) -> dict[str, object]:
+        inner = {
+            "severity": severity,
+            "suspected_techniques": ["T1059.001 Command Scripting"],
+            "key_indicators": ["synthetic-indicator"],
+            "false_positive_checks": ["Verify change ticket on host.invalid"],
+            "containment_actions": ["Isolate synthetic host 192.0.2.10"],
+        }
+        return {
+            "key": key,
+            "source": source,
+            "task_type": task_type,
+            "verifier_passed": verifier_passed,
+            "messages": [
+                {"role": "user", "content": user_text},
+                {
+                    "role": "assistant",
+                    "content": f"```json\n{json.dumps(inner)}\n```",
+                },
+            ],
+        }
+
+    distill_rows = [
+        _mk_distill("k1", "telemetry_triage", True, "High", "Alert 1 on 192.0.2.1"),
+        _mk_distill("k2", "telemetry_triage", True, "Critical", "Alert 2 on 192.0.2.2"),
+        _mk_distill("k3", "telemetry_triage", True, "Medium", "Event 3 on 198.51.100.3"),
+        _mk_distill("k4", "telemetry_triage", True, "Low", "Event 4 on 203.0.113.4"),
+        _mk_distill("k5", "telemetry_triage", True, "8", "Alert 5 on 192.0.2.5"),
+        _mk_distill("k6", "python_patch_test", True, "High", "Excluded patch row"),
+        _mk_distill("k7", "root_cause_analysis", True, "High", "Excluded RCA row"),
+        _mk_distill("k8", "telemetry_triage", False, "High", "Excluded unverified row"),
+    ]
+
+    assert adapt_distill_row(distill_rows[5]) is None
+    assert adapt_distill_row(distill_rows[6]) is None
+    assert adapt_distill_row(distill_rows[7]) is None
+
+    adapted_high = adapt_distill_row(distill_rows[4])
+    assert adapted_high is not None
+    assert adapted_high["public_or_synthetic"] is True
+    assert adapted_high["label"] == "high_priority_alert"
+    ok_json, parsed, err = parse_and_validate_triage_json(
+        adapted_high["messages"][-1]["content"]
+    )
+    assert ok_json, err
+    assert set(parsed.keys()) == {
+        "priority",
+        "source_type",
+        "mitre_hint",
+        "escalate_to_human",
+        "defensive_next_step",
+    }
+    assert parsed["priority"] == "high_priority_alert"
+    assert parsed["escalate_to_human"] is True
+    assert parsed["mitre_hint"] == "T1059.001"
+
+    distill_path = tmp_path / "distill.jsonl"
+    base_train_path = tmp_path / "l2_train.jsonl"
+    out_path = tmp_path / "combined.jsonl"
+    distill_path.write_text(
+        "\n".join(json.dumps(r) for r in distill_rows) + "\n", encoding="utf-8"
+    )
+    base_row = {
+        "group_id": "base-grp-1",
+        "source": "cisa_kev",
+        "label": "high_priority_alert",
+        "public_or_synthetic": True,
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "Synthetic base row 192.0.2.9"},
+            {
+                "role": "assistant",
+                "content": json.dumps(
+                    {
+                        "priority": "high_priority_alert",
+                        "source_type": "cisa_kev",
+                        "mitre_hint": "CISA-KEV",
+                        "escalate_to_human": True,
+                        "defensive_next_step": "Patch synthetic host.",
+                    }
+                ),
+            },
+        ],
+    }
+    base_train_path.write_text(json.dumps(base_row) + "\n", encoding="utf-8")
+
+    summary = build_combined_l2_train(
+        distill_input=distill_path,
+        base_train=base_train_path,
+        output_path=out_path,
+        val_path=None,
+        locked_test_path=None,
+        seed=42,
+    )
+    assert summary["distill_input_rows"] == 8
+    assert summary["distill_adapted_rows"] == 5
+    assert summary["distill_skipped_rows"] == 3
+    assert summary["base_train_rows"] == 1
+    assert summary["combined_rows"] == 6
+    assert summary["egress_block_verified"] is True
+    assert summary["zero_leakage_verified"] is True
+    assert summary["label_counts"] == {
+        "high_priority_alert": 4,
+        "routine_benign": 2,
+    }
+
+    # Inject a hard_soc_benchmark marker and confirm hard leakage rejection.
+    leaked_path = tmp_path / "distill_leaked.jsonl"
+    leaked_row = _mk_distill(
+        "k_leak",
+        "telemetry_triage",
+        True,
+        "High",
+        "Alert containing OCSF-HARD-001 marker",
+    )
+    leaked_path.write_text(json.dumps(leaked_row) + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="Benchmark marker"):
+        build_combined_l2_train(
+            distill_input=leaked_path,
+            base_train=base_train_path,
+            output_path=tmp_path / "combined_bad.jsonl",
+            val_path=None,
+            locked_test_path=None,
+            seed=42,
+        )

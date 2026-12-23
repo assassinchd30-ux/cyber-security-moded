@@ -349,6 +349,7 @@ def _train_and_eval_qlora(
     lora_alpha: int,
     gradient_checkpointing: bool,
     seed: int,
+    adapter_out: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Train L2 triage QLoRA adapter on A100-40GB (bf16 + 4-bit, no FP8)."""
     try:
@@ -489,9 +490,17 @@ def _train_and_eval_qlora(
     )
     trainer.train()
 
-    adapter_dir = output_dir / "adapter"
-    trainer.model.save_pretrained(str(adapter_dir))
+    from pipeline.artifact_guard import (
+        verify_safetensors_artifact,
+        write_sha256_manifest,
+    )
+
+    adapter_dir = adapter_out if adapter_out is not None else (output_dir / "adapter")
+    adapter_dir.mkdir(parents=True, exist_ok=True)
+    trainer.model.save_pretrained(str(adapter_dir), safe_serialization=True)
     tokenizer.save_pretrained(str(adapter_dir))
+    write_sha256_manifest(adapter_dir)
+    verify_safetensors_artifact(adapter_dir)
 
     model_for_eval = trainer.model
     model_for_eval.eval()
@@ -558,6 +567,7 @@ def run_l2_training(
     data_dir: Path,
     output_dir: Path,
     metrics_out: Path | None = None,
+    adapter_out: Path | None = None,
     model_name: str = DEFAULT_MODEL_NAME,
     group_key: str = "group_id",
     precision: str = "bf16",
@@ -603,6 +613,7 @@ def run_l2_training(
             locked_test_rows=locked_test_rows,
             model_name=model_name,
             output_dir=output_dir,
+            adapter_out=adapter_out,
             precision=resolved_precision,
             quantization=resolved_quant,
             max_seq_len=max_seq_len,
@@ -678,6 +689,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output JSON path (default: <output-dir>/l2_locked_test_metrics.json)",
     )
     parser.add_argument(
+        "--adapter-out",
+        type=Path,
+        default=None,
+        help="Optional directory to save .safetensors QLoRA adapter + SHA-256 manifest",
+    )
+    parser.add_argument(
         "--model-name",
         default=DEFAULT_MODEL_NAME,
         help=f"Hugging Face causal LM ID (default: {DEFAULT_MODEL_NAME})",
@@ -720,6 +737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         data_dir=args.data_dir,
         output_dir=args.output_dir,
         metrics_out=args.metrics_out,
+        adapter_out=args.adapter_out,
         model_name=args.model_name,
         group_key=args.group_key,
         precision=args.precision,

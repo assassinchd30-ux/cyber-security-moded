@@ -6,6 +6,9 @@ import importlib
 from typing import Any
 
 _EXPORTS: dict[str, str] = {
+    "ArtifactVerificationError": "pipeline.artifact_guard",
+    "verify_safetensors_artifact": "pipeline.artifact_guard",
+    "write_sha256_manifest": "pipeline.artifact_guard",
     "ALLOWED_DEFENSIVE_ACTIONS": "pipeline.offline_runner",
     "ApproverCredentials": "pipeline.offline_runner",
     "CollectorCredentials": "pipeline.offline_runner",
@@ -28,6 +31,7 @@ _EXPORTS: dict[str, str] = {
 __all__ = [
     "ALLOWED_DEFENSIVE_ACTIONS",
     "ApproverCredentials",
+    "ArtifactVerificationError",
     "CollectorCredentials",
     "LeastPrivilegeExecutor",
     "OfflinePipelineRunner",
@@ -43,6 +47,8 @@ __all__ = [
     "shannon_entropy",
     "temperature_scale_logits",
     "temperature_scale_probability",
+    "verify_safetensors_artifact",
+    "write_sha256_manifest",
 ]
 
 

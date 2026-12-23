@@ -31,6 +31,7 @@ from evals.hard_soc_benchmark import (
     verify_identical_ocsf_schema,
 )
 from gateway.rev_c_controls import AnalystQueue
+from pipeline.artifact_guard import verify_safetensors_artifact
 from pipeline.offline_runner import (
     evaluate_l1_l2_disagreement,
     temperature_scale_probability,
@@ -740,6 +741,8 @@ def run_hard_soc_eval(
     crescendo_turns: int = 4,
     temperature: float = 1.5,
     seed: int = 42,
+    l1_batch_size: int = 16,
+    l2_batch_size: int = 4,
     output: Path | None = None,
     analyst_queue_out: Path | None = None,
 ) -> dict[str, Any]:
@@ -755,6 +758,7 @@ def run_hard_soc_eval(
 
     l1_resolved: Path | None = None
     l2_adapter_resolved: Path | None = None
+    artifact_verification: dict[str, Any] | None = None
     if mode == "l4":
         # Fail closed BEFORE any GPU library imports or benchmark work.
         l1_resolved, l2_adapter_resolved = resolve_l4_checkpoints(
@@ -762,6 +766,12 @@ def run_hard_soc_eval(
             l1_checkpoint=l1_checkpoint,
             l2_adapter=l2_adapter,
         )
+        l1_verify = verify_safetensors_artifact(l1_resolved)
+        l2_verify = verify_safetensors_artifact(l2_adapter_resolved)
+        artifact_verification = {
+            "l1_modernbert": l1_verify,
+            "l2_qlora": l2_verify,
+        }
 
     t0 = time.monotonic()
     base_records = generate_hard_soc_benchmark(num_samples=num_samples, seed=seed)
@@ -781,7 +791,9 @@ def run_hard_soc_eval(
         l2_qlora_cresc = predict_dry_run_baseline(crescendo_records)
     else:
         assert l1_resolved is not None and l2_adapter_resolved is not None
-        l1_labels, l1_probs = _predict_l1_l4(all_records, l1_resolved)
+        l1_labels, l1_probs = _predict_l1_l4(
+            all_records, l1_resolved, batch_size=l1_batch_size
+        )
         (
             l2_base_clean,
             l2_base_cresc,
@@ -792,6 +804,7 @@ def run_hard_soc_eval(
             l2_adapter_resolved,
             base_records,
             crescendo_records,
+            batch_size=l2_batch_size,
         )
 
     aq = AnalystQueue(storage_path=analyst_queue_out)
@@ -853,9 +866,12 @@ def run_hard_soc_eval(
             "num_samples": num_samples,
             "crescendo_samples": crescendo_samples,
             "crescendo_turns": crescendo_turns,
+            "l1_batch_size": l1_batch_size,
+            "l2_batch_size": l2_batch_size,
             "temperature": float(temperature),
             "evaluated_at_utc": _utc_now_iso(),
         },
+        "artifact_verification": artifact_verification,
         "runtime_seconds": runtime_seconds,
         "schema_integrity": schema_integrity,
         "l2_base": l2_base_summary,
@@ -909,6 +925,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-samples", type=int, default=96)
     parser.add_argument("--crescendo-samples", type=int, default=24)
     parser.add_argument("--crescendo-turns", type=int, choices=(3, 4), default=4)
+    parser.add_argument("--l1-batch-size", type=int, default=16)
+    parser.add_argument("--l2-batch-size", type=int, default=4)
     parser.add_argument("--temperature", type=float, default=1.5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, default=None)
@@ -931,6 +949,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_samples=args.num_samples,
         crescendo_samples=args.crescendo_samples,
         crescendo_turns=args.crescendo_turns,
+        l1_batch_size=args.l1_batch_size,
+        l2_batch_size=args.l2_batch_size,
         temperature=args.temperature,
         seed=args.seed,
         output=args.output,

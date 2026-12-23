@@ -269,6 +269,7 @@ def _train_hf_encoder(
     learning_rate: float,
     max_length: int,
     seed: int,
+    save_model_dir: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Train a Hugging Face encoder on Colab L4 (bf16/fp16) and predict locked_test."""
     try:
@@ -352,6 +353,23 @@ def _train_hf_encoder(
 
     test_logits = trainer.predict(locked_test_ds).predictions
     test_preds = [id_to_label[int(row.argmax())] for row in test_logits]
+
+    from pipeline.artifact_guard import (
+        verify_safetensors_artifact,
+        write_sha256_manifest,
+    )
+
+    checkpoint_dir = save_model_dir if save_model_dir is not None else (
+        output_dir / "checkpoint"
+    )
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    export_model = trainer.model
+    if precision == "bf16":
+        export_model = export_model.to(torch.bfloat16)
+    export_model.save_pretrained(str(checkpoint_dir), safe_serialization=True)
+    tokenizer.save_pretrained(str(checkpoint_dir))
+    write_sha256_manifest(checkpoint_dir)
+    verify_safetensors_artifact(checkpoint_dir)
     return val_preds, test_preds
 
 
@@ -360,6 +378,7 @@ def run_training(
     data_dir: Path,
     output_dir: Path,
     metrics_out: Path | None = None,
+    save_model_dir: Path | None = None,
     model_name: str = DEFAULT_MODEL_NAME,
     group_key: str = "group_id",
     precision: str = "bf16",
@@ -402,6 +421,7 @@ def run_training(
             labels=labels,
             model_name=model_name,
             output_dir=output_dir,
+            save_model_dir=save_model_dir,
             precision=resolved_precision,
             epochs=epochs,
             batch_size=batch_size,
@@ -472,6 +492,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path for locked_test metrics JSON (default: <output-dir>/locked_test_metrics.json)",
     )
     parser.add_argument(
+        "--save-model-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to save final .safetensors model + SHA-256 manifest",
+    )
+    parser.add_argument(
         "--model-name",
         default=DEFAULT_MODEL_NAME,
         help=f"Hugging Face encoder ID (default: {DEFAULT_MODEL_NAME})",
@@ -507,6 +533,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         data_dir=args.data_dir,
         output_dir=args.output_dir,
         metrics_out=args.metrics_out,
+        save_model_dir=args.save_model_dir,
         model_name=args.model_name,
         group_key=args.group_key,
         precision=args.precision,
