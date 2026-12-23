@@ -20,6 +20,7 @@ from gateway.durable_gateway import (
     DuplicateApproverError,
     DurableGateway,
     EvidenceReplayError,
+    EvidenceSignatureError,
     GatewayValidationError,
     KeyRevokedError,
     KillSwitchEngagedError,
@@ -127,7 +128,9 @@ def test_redteam_cyrillic_homoglyph_target_rejected(tmp_path: Path) -> None:
         gw.close()
 
 
-@pytest.mark.parametrize("bad_target", ["../../etc/passwd", "dc01\x00", "dc01\n"])
+@pytest.mark.parametrize(
+    "bad_target", ["../../etc/passwd", "dc..01", "dc01\x00", "dc01\n"]
+)
 def test_redteam_path_traversal_and_control_chars_rejected(
     tmp_path: Path,
     bad_target: str,
@@ -475,6 +478,9 @@ def test_redteam_kill_switch_hard_lock_and_60s_lease_expiry(tmp_path: Path) -> N
     # Engage SQLite kill switch and confirm durability across restart.
     gw.engage_kill_switch("incident_lock", now_ts=5065)
     gw.close()
+    # Remove the lockfile so gw2 tests the SQLite kill_switch flag independently.
+    if kill_file.exists():
+        kill_file.unlink()
     gw2 = DurableGateway(
         ctx["db_path"],
         analyst_queue=ctx["aq"],
@@ -614,3 +620,53 @@ def test_sandbox_verify_pre_fail_post_pass_regression_and_gvisor_guard(
                 for_grpo_reward=True, runsc_bin="nonexistent-runsc-bin"
             ),
         )
+
+
+def test_redteam_forged_ed25519_evidence_and_approval_signatures_rejected(
+    tmp_path: Path,
+) -> None:
+    ctx = _setup_gateway(tmp_path)
+    gw: DurableGateway = ctx["gw"]
+    try:
+        ev, sig = _signed_evidence(ctx["col_priv"], b'{"event":"sig-forge-test"}')
+        bad_sig = ("0" if sig[0] != "0" else "1") + sig[1:]
+        with pytest.raises(EvidenceSignatureError):
+            gw.submit_evidence_and_propose(
+                order_id="ord-forged-ev",
+                collector_id="collector-01",
+                raw_evidence=ev,
+                signature_hex=bad_sig,
+                target_id="host-01",
+                tenant_id="tenant-lab",
+                action="isolate-host",
+                now_ts=2000,
+            )
+        assert len(ctx["aq"]) == 1
+
+        order = gw.submit_evidence_and_propose(
+            order_id="ord-forged-app",
+            collector_id="collector-01",
+            raw_evidence=ev,
+            signature_hex=sig,
+            target_id="host-01",
+            tenant_id="tenant-lab",
+            action="isolate-host",
+            mode="approved",
+            required_approvals=2,
+            now_ts=2001,
+        )
+        msg = approval_message(order["order_id"], order["order_digest"])
+        good_app_sig = sign_bytes(ctx["app1_priv"], msg)
+        bad_app_sig = ("0" if good_app_sig[0] != "0" else "1") + good_app_sig[1:]
+        with pytest.raises(EvidenceSignatureError):
+            gw.approve_order(
+                order_id="ord-forged-app",
+                approver_pubkey_hex=ctx["app1_pub"],
+                display_name="alice",
+                signature_hex=bad_app_sig,
+                now_ts=2002,
+            )
+        assert len(ctx["aq"]) == 2
+    finally:
+        gw.close()
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -30,13 +31,22 @@ _SURICATA_EVENT_TYPES = frozenset(
 _SURICATA_SEVERITY_MAP = {1: 4, 2: 3, 3: 2}
 
 
+def _epoch_to_utc_datetime(epoch: float) -> datetime:
+    if not math.isfinite(epoch):
+        raise ValueError("Timestamp out of supported range")
+    try:
+        return datetime.fromtimestamp(epoch, tz=UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError("Timestamp out of supported range") from exc
+
+
 def parse_timestamp(value: Any) -> tuple[str, int]:
     """Parse ISO-8601, Sysmon UTC, or Unix epoch timestamps into (ISO UTC, ms)."""
     if value is None or value == "":
         raise ValueError("Timestamp value is missing")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        dt = datetime.fromtimestamp(float(value), tz=UTC)
+        dt = _epoch_to_utc_datetime(float(value))
     elif isinstance(value, str):
         raw = value.strip()
         if not raw:
@@ -54,7 +64,7 @@ def parse_timestamp(value: Any) -> tuple[str, int]:
             else:
                 dt = dt.astimezone(UTC)
         else:
-            dt = datetime.fromtimestamp(epoch, tz=UTC)
+            dt = _epoch_to_utc_datetime(epoch)
     else:
         raise TypeError(f"Unsupported timestamp value: {value!r}")
 
@@ -481,6 +491,8 @@ def normalize_record(
     source: str | None = None,
 ) -> dict[str, Any]:
     """Normalize a single Sysmon, Zeek, or Suricata JSON object into OCSF."""
+    if not isinstance(record, Mapping):
+        raise TypeError(f"Expected mapping telemetry record, got {type(record).__name__}")
     resolved = source.lower() if source else detect_source(record)
     if resolved == "sysmon":
         return normalize_sysmon(record)
@@ -489,6 +501,9 @@ def normalize_record(
     if resolved == "suricata":
         return normalize_suricata(record)
     raise ValueError(f"Unsupported telemetry source: {resolved!r}")
+
+
+normalize_event = normalize_record
 
 
 def normalize_stream(

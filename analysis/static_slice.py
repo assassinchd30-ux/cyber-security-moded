@@ -45,8 +45,10 @@ def _loc_dict(loc: Any, snippet: Any = "") -> dict[str, Any] | None:
     }
 
 
-def _extract_trace_node(node: Any) -> dict[str, Any] | None:
+def _extract_trace_node(node: Any, _depth: int = 0) -> dict[str, Any] | None:
     """Unwrap Semgrep CliLoc and nested CliCall dataflow trace nodes."""
+    if _depth > 64:
+        raise ValueError("Dataflow trace nesting depth exceeded")
     if not isinstance(node, Sequence) or isinstance(node, (str, bytes)):
         return None
     if len(node) != 2 or not isinstance(node[0], str):
@@ -68,7 +70,7 @@ def _extract_trace_node(node: Any) -> dict[str, Any] | None:
             and not isinstance(body, (str, bytes))
             and len(body) >= 3
         ):
-            nested = _extract_trace_node(body[2])
+            nested = _extract_trace_node(body[2], _depth=_depth + 1)
             if nested is not None:
                 return nested
             return _loc_dict(body[0], "")
@@ -85,17 +87,21 @@ def _read_bounded_context(
     context_lines: int,
 ) -> list[dict[str, Any]]:
     """Read bounded source lines safely within repo_root, blocking path traversal."""
-    if repo_root is None or not rel_path or context_lines < 0:
+    if repo_root is None or not rel_path or context_lines < 0 or "\x00" in rel_path:
         return []
-    root_resolved = repo_root.resolve()
-    candidate = Path(rel_path)
-    target = candidate.resolve() if candidate.is_absolute() else (
-        root_resolved / candidate
-    ).resolve()
-    if not target.is_relative_to(root_resolved) or not target.is_file():
+    try:
+        root_resolved = repo_root.resolve()
+        candidate = Path(rel_path)
+        target = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else (root_resolved / candidate).resolve()
+        )
+        if not target.is_relative_to(root_resolved) or not target.is_file():
+            return []
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
         return []
-
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     if not lines:
         return []
     first = max(1, start_line - context_lines)
@@ -156,6 +162,10 @@ def extract_slices_from_semgrep(
     context_lines: int = 3,
 ) -> list[dict[str, Any]]:
     """Extract deterministic source-to-sink slices from Semgrep JSON output."""
+    if not isinstance(payload, Mapping):
+        raise TypeError(
+            f"Expected mapping Semgrep payload, got {type(payload).__name__}"
+        )
     results = payload.get("results", [])
     if not isinstance(results, Sequence) or isinstance(results, (str, bytes)):
         raise TypeError("Semgrep JSON 'results' must be a list")
@@ -224,6 +234,9 @@ def extract_slices_from_semgrep(
 
     slices.sort(key=lambda s: (s["path"], s["sink"]["start_line"], s["rule_id"]))
     return slices
+
+
+extract_slices = extract_slices_from_semgrep
 
 
 def build_slice_report(

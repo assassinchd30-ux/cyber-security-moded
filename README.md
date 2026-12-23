@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestones 1–7 establish deterministic local foundations, offline Rev C governance, the SQLite durable trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, an end-to-end offline runner, and a hard same-format OCSF + prompt-injection evaluation benchmark (**90/90 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–8 establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, an end-to-end offline runner, a hard same-format OCSF + prompt-injection benchmark, a stateful red-team judge (`13`-hole `--selftest`), and a 6-stage offline self-hardening loop with `QuarantineQueue` routing (**97/97 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -24,24 +24,26 @@ Milestones 1–7 establish deterministic local foundations, offline Rev C govern
 │   ├── build_splits.py             # Deterministic SHA-256 grouped 80/10/10 splitter
 │   └── build_l2_triage_dataset.py  # EgressBlock-gated L2 SOC triage JSONL builder
 ├── telemetry/
-│   ├── ocsf_normalizer.py          # Sysmon, Zeek, Suricata JSON -> minimal OCSF
+│   ├── ocsf_normalizer.py          # Sysmon, Zeek, Suricata JSON -> minimal OCSF (range/type-guarded)
 │   └── correlate_graph.py          # DuckDB time-window entity subgraph JSON
 ├── analysis/
-│   ├── static_slice.py             # semgrep --json -> source-to-sink slices
+│   ├── static_slice.py             # Depth-guarded semgrep --json -> source-to-sink slices
 │   └── sandbox_verify.py           # gVisor-ready pre-fail/post-pass/regression verifier
 ├── gateway/
 │   ├── rev_c_controls.py           # v10.2 (Rev C) fail-closed control-plane gates
-│   └── durable_gateway.py          # SQLite trust kernel v10.2 (Ed25519, caps, 60s lease, kill switch)
+│   └── durable_gateway.py          # SQLite BEGIN IMMEDIATE + depth-guarded trust kernel v10.2 (Ed25519, caps, 60s lease, kill switch, lock-free executor)
 ├── agents/
 │   └── tier3_roles.py              # Read-only, zero-tool Tier-3 roles (Tracer/Patcher/Critic/RuleWriter)
 ├── pipeline/
 │   └── offline_runner.py           # End-to-end v10.2 (Rev C) offline lab pipeline runner
 ├── evals/
-│   └── hard_soc_benchmark.py       # Same-format OCSF + prompt-injection resistance evaluator
+│   ├── hard_soc_benchmark.py       # Same-format OCSF + prompt-injection resistance evaluator
+│   ├── gateway_redteam.py          # Stateful World judge, delta-debugging shrink(), 13-hole --selftest
+│   └── self_hardening_loop.py      # 6-stage offline hardening loop routing tainted findings to QuarantineQueue
 ├── colab/
 │   ├── train_l1_guardrail.py       # Layer 1 ModernBERT-large L4 (bf16, no FP8) trainer
 │   └── train_l2_triage_a100.py     # Layer 2 SOC triage QLoRA trainer (bf16 + 4-bit, no FP8)
-└── tests/                          # Synthetic unit, red-team, E2E, and eval suite (90/90 passing)
+└── tests/                          # Synthetic unit, red-team, E2E, eval, and hardening suite (97/97 passing)
 ```
 
 ## Verified Lab Results
@@ -76,11 +78,17 @@ python3 -m pipeline.offline_runner --demo
 
 # 6. Run the hard same-format OCSF + prompt-injection dry-run benchmark
 python3 -m evals.hard_soc_benchmark --dry-run --output logs/hard_soc_eval/dry_run_report.json
+
+# 7. Run stateful gateway red-team --selftest (13 planted holes on temp copy)
+python3 -m evals.gateway_redteam --selftest --seed 42
+
+# 8. Run 6-stage offline self-hardening loop (writes logs/self_hardening/report.json)
+python3 -m evals.self_hardening_loop --seed 42
 ```
 
 ## Local Verification
 
-Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **90/90 tests passing**):
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **97/97 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile

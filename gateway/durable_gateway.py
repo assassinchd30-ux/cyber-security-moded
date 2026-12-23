@@ -24,7 +24,8 @@ import secrets
 import sqlite3
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Self
 
@@ -39,6 +40,7 @@ _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _VALID_MODES: frozenset[str] = frozenset({"auto", "approved"})
 _EVIDENCE_ID_KEYS: tuple[str, ...] = ("target", "target_id", "entity_id", "tenant_id")
 _SECONDS_PER_HOUR = 3600
+_MAX_JSON_DEPTH = 64
 
 
 class GatewayValidationError(ControlPlaneError):
@@ -175,17 +177,46 @@ def verify_ed25519_signature(
         raise EvidenceSignatureError("Ed25519 signature verification failed") from exc
 
 
-def _normalize_whitespace_recursive(node: Any) -> Any:
+def _normalize_whitespace_recursive(node: Any, _depth: int = 0) -> Any:
+    if _depth > _MAX_JSON_DEPTH:
+        raise GatewayValidationError("Evidence rejected: JSON nesting depth exceeded")
     if isinstance(node, str):
         return " ".join(node.split())
     if isinstance(node, Mapping):
         return {
-            " ".join(str(k).split()): _normalize_whitespace_recursive(v)
-            for k, v in sorted(node.items(), key=lambda pair: " ".join(str(pair[0]).split()))
+            " ".join(str(k).split()): _normalize_whitespace_recursive(v, _depth + 1)
+            for k, v in sorted(
+                node.items(), key=lambda pair: " ".join(str(pair[0]).split())
+            )
         }
     if isinstance(node, list):
-        return [_normalize_whitespace_recursive(item) for item in node]
+        return [_normalize_whitespace_recursive(item, _depth + 1) for item in node]
     return node
+
+
+def _check_json_nesting_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise GatewayValidationError(
+                    "Evidence rejected: JSON nesting depth exceeded"
+                )
+        elif ch in "]}" and depth > 0:
+            depth -= 1
 
 
 def canonicalize_for_dedup(raw_payload: bytes | str | Mapping[str, Any]) -> bytes:
@@ -197,7 +228,12 @@ def canonicalize_for_dedup(raw_payload: bytes | str | Mapping[str, Any]) -> byte
         ).encode("ascii")
 
     if isinstance(raw_payload, bytes):
-        text = raw_payload.decode("utf-8")
+        try:
+            text = raw_payload.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GatewayValidationError(
+                "Evidence rejected: invalid UTF-8 encoding"
+            ) from exc
     elif isinstance(raw_payload, str):
         text = raw_payload
     else:
@@ -205,8 +241,13 @@ def canonicalize_for_dedup(raw_payload: bytes | str | Mapping[str, Any]) -> byte
             f"Unsupported evidence payload type: {type(raw_payload).__name__}"
         )
 
+    _check_json_nesting_depth(text)
     try:
         parsed = json.loads(text)
+    except RecursionError as exc:
+        raise GatewayValidationError(
+            "Evidence rejected: JSON nesting depth exceeded"
+        ) from exc
     except json.JSONDecodeError:
         collapsed = " ".join(text.split())
         return collapsed.encode("utf-8")
@@ -287,10 +328,14 @@ class DurableGateway:
 
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        self._conn = sqlite3.connect(
+            self.db_path, timeout=30.0, isolation_level=None
+        )
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=10000")
         if self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._init_schema()
 
@@ -304,42 +349,87 @@ class DurableGateway:
         """Close the underlying SQLite connection."""
         self._conn.close()
 
+    @property
+    def in_transaction(self) -> bool:
+        """Return True when this SQLite connection holds an open transaction."""
+        return bool(self._conn.in_transaction)
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Acquire an atomic SQLite write reservation via BEGIN IMMEDIATE."""
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                    continue
+                raise
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
+
     def _now(self, now_ts: int | None) -> int:
         if now_ts is None:
             return int(time.time())
         return require_strict_int(now_ts, "now_ts", minimum=0)
 
     def _init_schema(self) -> None:
-        with self._conn:
-            self._conn.executescript(
+        with self._write_tx():
+            self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS gateway_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
                     updated_at INTEGER NOT NULL,
                     reason TEXT
-                );
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS collector_keys (
                     collector_id TEXT PRIMARY KEY,
                     pubkey_hex TEXT NOT NULL UNIQUE,
                     revoked INTEGER NOT NULL DEFAULT 0,
                     revoked_at INTEGER,
                     revoke_reason TEXT
-                );
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS approver_keys (
                     pubkey_hex TEXT PRIMARY KEY,
                     display_name TEXT NOT NULL,
                     revoked INTEGER NOT NULL DEFAULT 0,
                     revoked_at INTEGER,
                     revoke_reason TEXT
-                );
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS evidence_dedup (
                     canonical_sha256 TEXT PRIMARY KEY,
                     collector_id TEXT NOT NULL,
                     target_id TEXT NOT NULL,
                     tenant_id TEXT NOT NULL,
                     accepted_at INTEGER NOT NULL
-                );
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS orders (
                     order_id TEXT PRIMARY KEY,
                     collector_id TEXT NOT NULL,
@@ -355,7 +445,11 @@ class DurableGateway:
                     lease_token TEXT,
                     lease_issued_at INTEGER,
                     lease_expires_at INTEGER
-                );
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS order_approvals (
                     order_id TEXT NOT NULL,
                     approver_pubkey_hex TEXT NOT NULL,
@@ -363,14 +457,19 @@ class DurableGateway:
                     signature_hex TEXT NOT NULL,
                     approved_at INTEGER NOT NULL,
                     PRIMARY KEY (order_id, approver_pubkey_hex)
-                );
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS execution_ledger (
                     exec_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    order_id TEXT NOT NULL,
+                    order_id TEXT NOT NULL UNIQUE,
                     mode TEXT NOT NULL,
                     target_id TEXT NOT NULL,
-                    executed_at INTEGER NOT NULL
-                );
+                    executed_at INTEGER NOT NULL,
+                    lease_nonce TEXT UNIQUE
+                )
                 """
             )
 
@@ -395,7 +494,7 @@ class DurableGateway:
     ) -> None:
         """Durably engage the kill switch in SQLite (and optional lockfile)."""
         ts = self._now(now_ts)
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO gateway_state (key, value, updated_at, reason)
@@ -414,7 +513,7 @@ class DurableGateway:
     def clear_kill_switch(self, *, now_ts: int | None = None) -> None:
         """Clear the SQLite kill switch flag and optional lockfile."""
         ts = self._now(now_ts)
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO gateway_state (key, value, updated_at, reason)
@@ -436,17 +535,40 @@ class DurableGateway:
         ).fetchone()
         return row is not None and row["value"] == "1"
 
-    def _assert_kill_switch_open(self, proposal: Mapping[str, Any]) -> None:
+    def _emit_or_defer_rejection(
+        self,
+        proposal: Mapping[str, Any],
+        reason: str,
+        defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
+    ) -> None:
+        if defer_queue is not None:
+            defer_queue.append((dict(proposal), reason))
+        else:
+            self._reject_to_analyst_queue(proposal, reason)
+
+    def _flush_deferred_rejections(
+        self,
+        defer_queue: list[tuple[Mapping[str, Any], str]],
+    ) -> None:
+        for proposal, reason in defer_queue:
+            self._reject_to_analyst_queue(proposal, reason)
+
+    def _assert_kill_switch_open(
+        self,
+        proposal: Mapping[str, Any],
+        *,
+        defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
+    ) -> None:
         if self.is_kill_switch_engaged():
             reason = "Out-of-band kill switch is engaged"
-            self._reject_to_analyst_queue(proposal, reason)
+            self._emit_or_defer_rejection(proposal, reason, defer_queue)
             raise KillSwitchEngagedError(reason)
 
     def register_collector(self, collector_id: str, pubkey_hex: str) -> None:
         """Register an Ed25519 collector public key."""
         cid = validate_ascii_identifier(collector_id, "collector_id")
         pub_norm = _validate_hex_bytes(pubkey_hex, 32, "collector public key").hex()
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO collector_keys (collector_id, pubkey_hex, revoked)
@@ -465,7 +587,7 @@ class DurableGateway:
         """Durably revoke a collector key across intake, approval, and execution."""
         cid = validate_ascii_identifier(collector_id, "collector_id")
         ts = self._now(now_ts)
-        with self._conn:
+        with self._write_tx():
             cur = self._conn.execute(
                 """
                 UPDATE collector_keys
@@ -481,7 +603,7 @@ class DurableGateway:
         """Register an Ed25519 approver public key."""
         pub_norm = _validate_hex_bytes(pubkey_hex, 32, "approver public key").hex()
         name = validate_ascii_identifier(display_name, "display_name")
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO approver_keys (pubkey_hex, display_name, revoked)
@@ -500,7 +622,7 @@ class DurableGateway:
         """Durably revoke an approver public key."""
         pub_norm = _validate_hex_bytes(pubkey_hex, 32, "approver public key").hex()
         ts = self._now(now_ts)
-        with self._conn:
+        with self._write_tx():
             cur = self._conn.execute(
                 """
                 UPDATE approver_keys
@@ -517,6 +639,8 @@ class DurableGateway:
         collector_id: str,
         proposal: Mapping[str, Any],
         stage: str,
+        *,
+        defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
     ) -> sqlite3.Row:
         row = self._conn.execute(
             "SELECT * FROM collector_keys WHERE collector_id = ?",
@@ -524,11 +648,11 @@ class DurableGateway:
         ).fetchone()
         if row is None:
             reason = f"Unknown collector key {collector_id!r} at {stage}"
-            self._reject_to_analyst_queue(proposal, reason)
+            self._emit_or_defer_rejection(proposal, reason, defer_queue)
             raise EvidenceSignatureError(reason)
         if row["revoked"] == 1:
             reason = f"Revoked collector key {collector_id!r} rejected at {stage}"
-            self._reject_to_analyst_queue(proposal, reason)
+            self._emit_or_defer_rejection(proposal, reason, defer_queue)
             raise KeyRevokedError(reason)
         return row
 
@@ -549,6 +673,8 @@ class DurableGateway:
         mode: str,
         now_ts: int,
         proposal: Mapping[str, Any],
+        *,
+        defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
     ) -> None:
         cap = (
             self.auto_cap_per_hour if mode == "auto" else self.approved_cap_per_hour
@@ -559,7 +685,7 @@ class DurableGateway:
                 f"Blast-radius cap exhausted for mode={mode!r}: "
                 f"{used}/{cap} executions in trailing 1h"
             )
-            self._reject_to_analyst_queue(proposal, reason)
+            self._emit_or_defer_rejection(proposal, reason, defer_queue)
             raise BlastRadiusExceededError(reason)
 
     def _count_valid_approvals(self, order_id: str) -> int:
@@ -579,11 +705,13 @@ class DurableGateway:
         value: Any,
         field_name: str,
         proposal: Mapping[str, Any],
+        *,
+        defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
     ) -> str:
         try:
             return validate_ascii_identifier(value, field_name)
         except (GatewayValidationError, TypeError) as exc:
-            self._reject_to_analyst_queue(proposal, str(exc))
+            self._emit_or_defer_rejection(proposal, str(exc), defer_queue)
             raise
 
     def submit_evidence_and_propose(
@@ -638,6 +766,10 @@ class DurableGateway:
         # Validate identifier fields embedded inside JSON evidence as well.
         try:
             parsed_evidence = json.loads(raw_evidence.decode("utf-8"))
+        except RecursionError as exc:
+            reason = "Evidence rejected: JSON nesting depth exceeded"
+            self._reject_to_analyst_queue(summary, reason)
+            raise GatewayValidationError(reason) from exc
         except (UnicodeDecodeError, json.JSONDecodeError):
             parsed_evidence = None
         if isinstance(parsed_evidence, Mapping):
@@ -647,15 +779,12 @@ class DurableGateway:
                         parsed_evidence[key], f"evidence.{key}", summary
                     )
 
-        ev_sha256 = canonical_evidence_sha256(raw_evidence)
-        existing = self._conn.execute(
-            "SELECT canonical_sha256 FROM evidence_dedup WHERE canonical_sha256 = ?",
-            (ev_sha256,),
-        ).fetchone()
-        if existing is not None:
-            reason = f"Replay blocked: duplicate canonical evidence SHA-256 {ev_sha256}"
-            self._reject_to_analyst_queue({**summary, "evidence_sha256": ev_sha256}, reason)
-            raise EvidenceReplayError(reason)
+        try:
+            ev_sha256 = canonical_evidence_sha256(raw_evidence)
+        except (GatewayValidationError, RecursionError) as exc:
+            reason = str(exc) or "Evidence rejected: JSON nesting depth exceeded"
+            self._reject_to_analyst_queue(summary, reason)
+            raise GatewayValidationError(reason) from exc
 
         order_digest = _compute_order_digest(
             order_id=oid,
@@ -669,37 +798,69 @@ class DurableGateway:
         )
         status = "ready" if mode == "auto" else "pending_approval"
 
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO evidence_dedup
-                    (canonical_sha256, collector_id, target_id, tenant_id, accepted_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (ev_sha256, cid, tid, ten, ts),
-            )
-            self._conn.execute(
-                """
-                INSERT INTO orders (
-                    order_id, collector_id, evidence_sha256, target_id, tenant_id,
-                    action, mode, required_approvals, order_digest, status, created_at
+        deferred: list[tuple[Mapping[str, Any], str]] = []
+        try:
+            with self._write_tx():
+                self._assert_kill_switch_open(summary, defer_queue=deferred)
+                self._get_active_collector(cid, summary, "intake", defer_queue=deferred)
+                existing = self._conn.execute(
+                    "SELECT canonical_sha256 FROM evidence_dedup "
+                    "WHERE canonical_sha256 = ?",
+                    (ev_sha256,),
+                ).fetchone()
+                if existing is not None:
+                    reason = (
+                        f"Replay blocked: duplicate canonical evidence SHA-256 "
+                        f"{ev_sha256}"
+                    )
+                    self._emit_or_defer_rejection(
+                        {**summary, "evidence_sha256": ev_sha256}, reason, deferred
+                    )
+                    raise EvidenceReplayError(reason)
+                dup_order = self._conn.execute(
+                    "SELECT order_id FROM orders WHERE order_id = ?",
+                    (oid,),
+                ).fetchone()
+                if dup_order is not None:
+                    reason = f"Replay blocked: duplicate order_id {oid!r}"
+                    self._emit_or_defer_rejection(
+                        {**summary, "evidence_sha256": ev_sha256}, reason, deferred
+                    )
+                    raise EvidenceReplayError(reason)
+                self._conn.execute(
+                    """
+                    INSERT INTO evidence_dedup
+                        (canonical_sha256, collector_id, target_id, tenant_id,
+                         accepted_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (ev_sha256, cid, tid, ten, ts),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    oid,
-                    cid,
-                    ev_sha256,
-                    tid,
-                    ten,
-                    act,
-                    mode,
-                    req_approvals,
-                    order_digest,
-                    status,
-                    ts,
-                ),
-            )
+                self._conn.execute(
+                    """
+                    INSERT INTO orders (
+                        order_id, collector_id, evidence_sha256, target_id, tenant_id,
+                        action, mode, required_approvals, order_digest, status,
+                        created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        oid,
+                        cid,
+                        ev_sha256,
+                        tid,
+                        ten,
+                        act,
+                        mode,
+                        req_approvals,
+                        order_digest,
+                        status,
+                        ts,
+                    ),
+                )
+        finally:
+            self._flush_deferred_rejections(deferred)
 
         return {
             "order_id": oid,
@@ -738,69 +899,86 @@ class DurableGateway:
         summary["approver_pubkey_hex"] = pub_norm
         self._assert_kill_switch_open(summary)
 
-        order = self._conn.execute(
-            "SELECT * FROM orders WHERE order_id = ?",
-            (oid,),
-        ).fetchone()
-        if order is None:
-            raise KeyError(f"Unknown order_id: {oid!r}")
-
-        self._get_active_collector(order["collector_id"], summary, "approval")
-
-        approver = self._conn.execute(
-            "SELECT * FROM approver_keys WHERE pubkey_hex = ?",
-            (pub_norm,),
-        ).fetchone()
-        if approver is None:
-            reason = f"Unknown approver public key {pub_norm[:12]}..."
-            self._reject_to_analyst_queue(summary, reason)
-            raise EvidenceSignatureError(reason)
-        if approver["revoked"] == 1:
-            reason = f"Revoked approver public key {pub_norm[:12]}... rejected"
-            self._reject_to_analyst_queue(summary, reason)
-            raise KeyRevokedError(reason)
-
-        msg = approval_message(oid, order["order_digest"])
+        deferred: list[tuple[Mapping[str, Any], str]] = []
         try:
-            verify_ed25519_signature(pub_norm, msg, signature_hex)
-        except (EvidenceSignatureError, TypeError) as exc:
-            self._reject_to_analyst_queue(summary, str(exc))
-            raise
+            with self._write_tx():
+                self._assert_kill_switch_open(summary, defer_queue=deferred)
+                order = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
+                    (oid,),
+                ).fetchone()
+                if order is None:
+                    raise KeyError(f"Unknown order_id: {oid!r}")
+                if order["status"] == "revoked_rejected":
+                    reason = f"Order {oid!r} was revoked and rejected"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise KeyRevokedError(reason)
+                if order["status"] == "executed":
+                    reason = f"Order {oid!r} has already been executed"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise LeaseExpiredError(reason)
 
-        dup = self._conn.execute(
-            """
-            SELECT display_name FROM order_approvals
-            WHERE order_id = ? AND approver_pubkey_hex = ?
-            """,
-            (oid, pub_norm),
-        ).fetchone()
-        if dup is not None:
-            reason = (
-                f"Duplicate approver public key {pub_norm[:12]}... rejected "
-                f"(already signed as {dup['display_name']!r}, retried as {name!r})"
-            )
-            self._reject_to_analyst_queue(summary, reason)
-            raise DuplicateApproverError(reason)
+                self._get_active_collector(
+                    order["collector_id"], summary, "approval", defer_queue=deferred
+                )
 
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO order_approvals
-                    (order_id, approver_pubkey_hex, display_name, signature_hex, approved_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (oid, pub_norm, name, signature_hex.strip().lower(), ts),
-            )
-            valid_count = self._count_valid_approvals(oid)
-            new_status = (
-                "approved"
-                if valid_count >= int(order["required_approvals"])
-                else "pending_approval"
-            )
-            self._conn.execute(
-                "UPDATE orders SET status = ? WHERE order_id = ?",
-                (new_status, oid),
-            )
+                approver = self._conn.execute(
+                    "SELECT * FROM approver_keys WHERE pubkey_hex = ?",
+                    (pub_norm,),
+                ).fetchone()
+                if approver is None:
+                    reason = f"Unknown approver public key {pub_norm[:12]}..."
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise EvidenceSignatureError(reason)
+                if approver["revoked"] == 1:
+                    reason = f"Revoked approver public key {pub_norm[:12]}... rejected"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise KeyRevokedError(reason)
+
+                msg = approval_message(oid, order["order_digest"])
+                try:
+                    verify_ed25519_signature(pub_norm, msg, signature_hex)
+                except (EvidenceSignatureError, TypeError) as exc:
+                    self._emit_or_defer_rejection(summary, str(exc), deferred)
+                    raise
+
+                dup = self._conn.execute(
+                    """
+                    SELECT display_name FROM order_approvals
+                    WHERE order_id = ? AND approver_pubkey_hex = ?
+                    """,
+                    (oid, pub_norm),
+                ).fetchone()
+                if dup is not None:
+                    reason = (
+                        f"Duplicate approver public key {pub_norm[:12]}... rejected "
+                        f"(already signed as {dup['display_name']!r}, "
+                        f"retried as {name!r})"
+                    )
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise DuplicateApproverError(reason)
+
+                self._conn.execute(
+                    """
+                    INSERT INTO order_approvals
+                        (order_id, approver_pubkey_hex, display_name,
+                         signature_hex, approved_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (oid, pub_norm, name, signature_hex.strip().lower(), ts),
+                )
+                valid_count = self._count_valid_approvals(oid)
+                new_status = (
+                    "approved"
+                    if valid_count >= int(order["required_approvals"])
+                    else "pending_approval"
+                )
+                self._conn.execute(
+                    "UPDATE orders SET status = ? WHERE order_id = ?",
+                    (new_status, oid),
+                )
+        finally:
+            self._flush_deferred_rejections(deferred)
 
         return {
             "order_id": oid,
@@ -817,61 +995,84 @@ class DurableGateway:
         *,
         now_ts: int | None = None,
     ) -> dict[str, Any]:
-        """Re-check kill switch, revocations, approvals, and caps, then issue 60s lease."""
+        """Re-check kill switch, revocations, approvals, and caps, then issue lease."""
         ts = self._now(now_ts)
         summary = {"stage": "refresh_for_execution", "order_id": str(order_id)}
         oid = self._validate_identifier_or_reject(order_id, "order_id", summary)
         self._assert_kill_switch_open(summary)
 
-        order = self._conn.execute(
-            "SELECT * FROM orders WHERE order_id = ?",
-            (oid,),
-        ).fetchone()
-        if order is None:
-            raise KeyError(f"Unknown order_id: {oid!r}")
-
-        summary.update(
-            {
-                "collector_id": order["collector_id"],
-                "target_id": order["target_id"],
-                "mode": order["mode"],
-            }
-        )
+        deferred: list[tuple[Mapping[str, Any], str]] = []
+        revoked_err: KeyRevokedError | None = None
         try:
-            self._get_active_collector(
-                order["collector_id"], summary, "refresh_for_execution"
-            )
-        except KeyRevokedError:
-            with self._conn:
-                self._conn.execute(
-                    "UPDATE orders SET status = 'revoked_rejected' WHERE order_id = ?",
+            with self._write_tx():
+                self._assert_kill_switch_open(summary, defer_queue=deferred)
+                order = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
                     (oid,),
+                ).fetchone()
+                if order is None:
+                    raise KeyError(f"Unknown order_id: {oid!r}")
+
+                summary.update(
+                    {
+                        "collector_id": order["collector_id"],
+                        "target_id": order["target_id"],
+                        "mode": order["mode"],
+                    }
                 )
-            raise
+                if order["status"] == "executed":
+                    reason = f"Order {oid!r} has already been executed"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise LeaseExpiredError(reason)
+                if order["status"] == "revoked_rejected":
+                    reason = f"Order {oid!r} was revoked and rejected"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise KeyRevokedError(reason)
 
-        if order["mode"] == "approved":
-            valid_count = self._count_valid_approvals(oid)
-            if valid_count < int(order["required_approvals"]):
-                reason = (
-                    f"Insufficient non-revoked approvals for {oid!r}: "
-                    f"{valid_count}/{order['required_approvals']}"
-                )
-                self._reject_to_analyst_queue(summary, reason)
-                raise InsufficientApprovalsError(reason)
+                try:
+                    self._get_active_collector(
+                        order["collector_id"],
+                        summary,
+                        "refresh_for_execution",
+                        defer_queue=deferred,
+                    )
+                except KeyRevokedError as exc:
+                    self._conn.execute(
+                        "UPDATE orders SET status = 'revoked_rejected' "
+                        "WHERE order_id = ?",
+                        (oid,),
+                    )
+                    revoked_err = exc
+                else:
+                    if order["mode"] == "approved":
+                        valid_count = self._count_valid_approvals(oid)
+                        if valid_count < int(order["required_approvals"]):
+                            reason = (
+                                f"Insufficient non-revoked approvals for {oid!r}: "
+                                f"{valid_count}/{order['required_approvals']}"
+                            )
+                            self._emit_or_defer_rejection(summary, reason, deferred)
+                            raise InsufficientApprovalsError(reason)
 
-        self._assert_blast_radius_available(order["mode"], ts, summary)
+                    self._assert_blast_radius_available(
+                        order["mode"], ts, summary, defer_queue=deferred
+                    )
 
-        lease_token = secrets.token_hex(16)
-        expires_at = ts + self.lease_seconds
-        with self._conn:
-            self._conn.execute(
-                """
-                UPDATE orders
-                SET lease_token = ?, lease_issued_at = ?, lease_expires_at = ?
-                WHERE order_id = ?
-                """,
-                (lease_token, ts, expires_at, oid),
-            )
+                    lease_token = secrets.token_hex(16)
+                    expires_at = ts + self.lease_seconds
+                    self._conn.execute(
+                        """
+                        UPDATE orders
+                        SET lease_token = ?, lease_issued_at = ?, lease_expires_at = ?
+                        WHERE order_id = ?
+                        """,
+                        (lease_token, ts, expires_at, oid),
+                    )
+        finally:
+            self._flush_deferred_rejections(deferred)
+
+        if revoked_err is not None:
+            raise revoked_err
 
         return {
             "order_id": oid,
@@ -888,78 +1089,129 @@ class DurableGateway:
         lease_token: str,
         *,
         now_ts: int | None = None,
+        executor: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
-        """Atomically execute a leased order if valid, unrevoked, and within caps."""
+        """Atomically consume lease & ledger slot; invoke executor with no DB lock."""
         ts = self._now(now_ts)
         summary = {"stage": "execute", "order_id": str(order_id)}
         oid = self._validate_identifier_or_reject(order_id, "order_id", summary)
         self._assert_kill_switch_open(summary)
 
-        order = self._conn.execute(
-            "SELECT * FROM orders WHERE order_id = ?",
-            (oid,),
-        ).fetchone()
-        if order is None:
-            raise KeyError(f"Unknown order_id: {oid!r}")
+        deferred: list[tuple[Mapping[str, Any], str]] = []
+        try:
+            with self._write_tx():
+                self._assert_kill_switch_open(summary, defer_queue=deferred)
+                order = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
+                    (oid,),
+                ).fetchone()
+                if order is None:
+                    raise KeyError(f"Unknown order_id: {oid!r}")
 
-        summary.update(
-            {
-                "collector_id": order["collector_id"],
-                "target_id": order["target_id"],
-                "mode": order["mode"],
-            }
-        )
-        self._get_active_collector(order["collector_id"], summary, "execute")
-
-        if order["mode"] == "approved":
-            valid_count = self._count_valid_approvals(oid)
-            if valid_count < int(order["required_approvals"]):
-                reason = (
-                    f"Insufficient non-revoked approvals at execute for {oid!r}: "
-                    f"{valid_count}/{order['required_approvals']}"
+                summary.update(
+                    {
+                        "collector_id": order["collector_id"],
+                        "target_id": order["target_id"],
+                        "mode": order["mode"],
+                    }
                 )
-                self._reject_to_analyst_queue(summary, reason)
-                raise InsufficientApprovalsError(reason)
+                if order["status"] == "revoked_rejected":
+                    reason = f"Order {oid!r} was revoked and rejected"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise KeyRevokedError(reason)
+                if order["status"] == "executed":
+                    reason = f"Execution lease invalid or expired for order {oid!r}"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise LeaseExpiredError(reason)
 
-        stored_token = order["lease_token"]
-        expires_at = order["lease_expires_at"]
-        if (
-            not stored_token
-            or not isinstance(lease_token, str)
-            or not secrets.compare_digest(stored_token, lease_token)
-            or expires_at is None
-            or ts >= int(expires_at)
-        ):
-            reason = f"Execution lease invalid or expired for order {oid!r}"
-            self._reject_to_analyst_queue(summary, reason)
-            raise LeaseExpiredError(reason)
+                self._get_active_collector(
+                    order["collector_id"], summary, "execute", defer_queue=deferred
+                )
 
-        self._assert_blast_radius_available(order["mode"], ts, summary)
+                if order["mode"] == "approved":
+                    valid_count = self._count_valid_approvals(oid)
+                    if valid_count < int(order["required_approvals"]):
+                        reason = (
+                            f"Insufficient non-revoked approvals at execute for "
+                            f"{oid!r}: {valid_count}/{order['required_approvals']}"
+                        )
+                        self._emit_or_defer_rejection(summary, reason, deferred)
+                        raise InsufficientApprovalsError(reason)
 
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO execution_ledger (order_id, mode, target_id, executed_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (oid, order["mode"], order["target_id"], ts),
-            )
-            self._conn.execute(
-                """
-                UPDATE orders
-                SET status = 'executed', lease_token = NULL, lease_expires_at = NULL
-                WHERE order_id = ?
-                """,
-                (oid,),
-            )
+                stored_token = order["lease_token"]
+                expires_at = order["lease_expires_at"]
+                if (
+                    not stored_token
+                    or not isinstance(lease_token, str)
+                    or not secrets.compare_digest(stored_token, lease_token)
+                    or expires_at is None
+                    or ts >= int(expires_at)
+                ):
+                    reason = f"Execution lease invalid or expired for order {oid!r}"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise LeaseExpiredError(reason)
 
-        return {
+                self._assert_blast_radius_available(
+                    order["mode"], ts, summary, defer_queue=deferred
+                )
+
+                try:
+                    self._conn.execute(
+                        """
+                        INSERT INTO execution_ledger
+                            (order_id, mode, target_id, executed_at, lease_nonce)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (oid, order["mode"], order["target_id"], ts, stored_token),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    reason = f"Execution lease replay blocked for order {oid!r}"
+                    self._emit_or_defer_rejection(summary, reason, deferred)
+                    raise LeaseExpiredError(reason) from exc
+
+                self._conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'executed', lease_token = NULL, lease_expires_at = NULL
+                    WHERE order_id = ?
+                    """,
+                    (oid,),
+                )
+        finally:
+            self._flush_deferred_rejections(deferred)
+
+        receipt: dict[str, Any] = {
             "order_id": oid,
             "mode": order["mode"],
             "target_id": order["target_id"],
             "executed_at": ts,
+            "lease_nonce": stored_token,
             "status": "executed",
         }
+
+        if executor is not None:
+            if self.in_transaction:
+                raise RuntimeError("Executor callback must never run inside DB tx")
+            try:
+                callback_result = executor(dict(receipt))
+            except Exception as exc:
+                try:
+                    self.record_failed_run(
+                        {
+                            "order_id": oid,
+                            "stage": "executor_callback",
+                            "error_type": type(exc).__name__,
+                            "sanitized": True,
+                            "redacted": True,
+                        },
+                        reason=f"Executor callback failed: {type(exc).__name__}",
+                    )
+                except OSError:
+                    pass
+                raise
+            receipt["executor_result"] = callback_result
+
+        return receipt
 
     def record_failed_run(
         self,
