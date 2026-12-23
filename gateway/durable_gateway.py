@@ -507,6 +507,16 @@ def approval_message(order_id: str, order_digest: str) -> bytes:
     return f"approve:{order_id}:{order_digest}".encode("ascii")
 
 
+def rollback_message(
+    order_id: str,
+    order_digest: str,
+    reason: str = "operator_rollback",
+) -> bytes:
+    """Return the canonical Ed25519 message bytes signed for containment rollback."""
+    clean_reason = reason.strip() or "operator_rollback"
+    return f"rollback:{order_id}:{order_digest}:{clean_reason}".encode("ascii")
+
+
 def _compute_order_digest(
     *,
     order_id: str,
@@ -517,8 +527,9 @@ def _compute_order_digest(
     action: str,
     mode: str,
     required_approvals: int,
+    ttl_seconds: int | None = None,
 ) -> str:
-    body = {
+    body: dict[str, Any] = {
         "action": action,
         "collector_id": collector_id,
         "evidence_sha256": evidence_sha256,
@@ -528,6 +539,8 @@ def _compute_order_digest(
         "target_id": target_id,
         "tenant_id": tenant_id,
     }
+    if ttl_seconds is not None:
+        body["ttl_seconds"] = ttl_seconds
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
     ).hexdigest()
@@ -696,7 +709,43 @@ class DurableGateway:
                     created_at INTEGER NOT NULL,
                     lease_token TEXT,
                     lease_issued_at INTEGER,
-                    lease_expires_at INTEGER
+                    lease_expires_at INTEGER,
+                    ttl_seconds INTEGER,
+                    containment_status TEXT,
+                    containment_expires_at INTEGER,
+                    rolled_back_at INTEGER,
+                    rollback_reason TEXT
+                )
+                """
+            )
+            order_cols = {
+                str(col["name"])
+                for col in self._conn.execute("PRAGMA table_info(orders)").fetchall()
+            }
+            for col_name, col_type in (
+                ("ttl_seconds", "INTEGER"),
+                ("containment_status", "TEXT"),
+                ("containment_expires_at", "INTEGER"),
+                ("rolled_back_at", "INTEGER"),
+                ("rollback_reason", "TEXT"),
+            ):
+                if col_name not in order_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE orders ADD COLUMN {col_name} {col_type}"
+                    )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rollback_ledger (
+                    rollback_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    approver_pubkey_hex TEXT,
+                    signature_hex TEXT,
+                    reason TEXT NOT NULL,
+                    transition_status TEXT NOT NULL,
+                    transitioned_at INTEGER NOT NULL
                 )
                 """
             )
@@ -1090,12 +1139,18 @@ class DurableGateway:
         required_approvals: int = 2,
         asset_metadata: Mapping[str, Any] | None = None,
         risk_score: CompositeRiskScore | float | None = None,
+        ttl_seconds: int | None = None,
         now_ts: int | None = None,
     ) -> dict[str, Any]:
         """Verify collector signature, IDs, policy, and dedup, then store order."""
         ts = self._now(now_ts)
         req_approvals = require_strict_int(
             required_approvals, "required_approvals", minimum=0
+        )
+        ttl_val = (
+            require_strict_int(ttl_seconds, "ttl_seconds", minimum=1)
+            if ttl_seconds is not None
+            else None
         )
         if not isinstance(raw_evidence, bytes):
             raise TypeError(
@@ -1177,6 +1232,7 @@ class DurableGateway:
             action=act,
             mode=mode,
             required_approvals=req_approvals,
+            ttl_seconds=ttl_val,
         )
         status = "ready" if mode == "auto" else "pending_approval"
 
@@ -1223,9 +1279,9 @@ class DurableGateway:
                     INSERT INTO orders (
                         order_id, collector_id, evidence_sha256, target_id, tenant_id,
                         action, mode, required_approvals, order_digest, status,
-                        created_at
+                        created_at, ttl_seconds, containment_status
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
                     """,
                     (
                         oid,
@@ -1239,6 +1295,7 @@ class DurableGateway:
                         order_digest,
                         status,
                         ts,
+                        ttl_val,
                     ),
                 )
         finally:
@@ -1252,6 +1309,7 @@ class DurableGateway:
             "action": act,
             "mode": mode,
             "required_approvals": req_approvals,
+            "ttl_seconds": ttl_val,
             "evidence_sha256": ev_sha256,
             "order_digest": order_digest,
             "status": status,
@@ -1604,13 +1662,22 @@ class DurableGateway:
                     self._emit_or_defer_rejection(summary, reason, deferred)
                     raise LeaseExpiredError(reason) from exc
 
+                ttl_raw = order["ttl_seconds"]
+                ttl_val = int(ttl_raw) if ttl_raw is not None else None
+                containment_expires_at = (
+                    ts + ttl_val if ttl_val is not None else None
+                )
                 self._conn.execute(
                     """
                     UPDATE orders
-                    SET status = 'executed', lease_token = NULL, lease_expires_at = NULL
+                    SET status = 'executed',
+                        lease_token = NULL,
+                        lease_expires_at = NULL,
+                        containment_status = 'applied',
+                        containment_expires_at = ?
                     WHERE order_id = ?
                     """,
-                    (oid,),
+                    (containment_expires_at, oid),
                 )
         finally:
             self._flush_deferred_rejections(deferred)
@@ -1630,6 +1697,9 @@ class DurableGateway:
             "executed_at": ts,
             "lease_nonce": stored_token,
             "status": "executed",
+            "containment_status": "applied",
+            "ttl_seconds": ttl_val,
+            "expires_at": containment_expires_at,
         }
         receipt_digest = hashlib.sha256(
             json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode(
@@ -1661,6 +1731,277 @@ class DurableGateway:
             receipt["executor_result"] = callback_result
 
         return receipt
+
+    def get_containment_state(self, order_id: str) -> dict[str, Any]:
+        """Return durable containment lifecycle state for an order."""
+        oid = validate_ascii_identifier(order_id, "order_id")
+        order_row = self._conn.execute(
+            """
+            SELECT order_id, status, ttl_seconds, containment_status,
+                   containment_expires_at, rolled_back_at, rollback_reason
+            FROM orders
+            WHERE order_id = ?
+            """,
+            (oid,),
+        ).fetchone()
+        if order_row is None:
+            raise KeyError(f"Unknown order_id: {oid!r}")
+        c_status = order_row["containment_status"] or (
+            "applied" if order_row["status"] == "executed" else "pending"
+        )
+        return {
+            "order_id": str(order_row["order_id"]),
+            "order_status": str(order_row["status"]),
+            "status": str(c_status),
+            "ttl_seconds": (
+                int(order_row["ttl_seconds"])
+                if order_row["ttl_seconds"] is not None
+                else None
+            ),
+            "expires_at": (
+                int(order_row["containment_expires_at"])
+                if order_row["containment_expires_at"] is not None
+                else None
+            ),
+            "rolled_back_at": (
+                int(order_row["rolled_back_at"])
+                if order_row["rolled_back_at"] is not None
+                else None
+            ),
+            "rollback_reason": order_row["rollback_reason"],
+        }
+
+    def rollback_order(
+        self,
+        *,
+        order_id: str,
+        approver_pubkey_hex: str,
+        signature_hex: str,
+        reason: str = "operator_rollback",
+        now_ts: int | None = None,
+        executor: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Signed rollback (applied -> rolled_back); never consumes blast-radius cap."""
+        ts = self._now(now_ts)
+        if not isinstance(reason, str):
+            raise TypeError(
+                f"Expected str for 'reason', got {type(reason).__name__}"
+            )
+        clean_reason = reason.strip() or "operator_rollback"
+        if not clean_reason.isascii():
+            raise GatewayValidationError(
+                "Rollback 'reason' rejected: must contain ASCII characters only"
+            )
+        summary = {
+            "stage": "rollback",
+            "order_id": str(order_id),
+            "reason": clean_reason,
+        }
+        oid = self._validate_identifier_or_reject(order_id, "order_id", summary)
+        pub_norm = _validate_hex_bytes(
+            approver_pubkey_hex, 32, "approver public key"
+        ).hex()
+        summary["approver_pubkey_hex"] = pub_norm
+
+        deferred: list[tuple[Mapping[str, Any], str]] = []
+        rollback_id = f"rb-{secrets.token_hex(8)}"
+        try:
+            with self._write_tx():
+                order_row = self._conn.execute(
+                    "SELECT * FROM orders WHERE order_id = ?",
+                    (oid,),
+                ).fetchone()
+                if order_row is None:
+                    raise KeyError(f"Unknown order_id: {oid!r}")
+
+                approver_row = self._conn.execute(
+                    "SELECT * FROM approver_keys WHERE pubkey_hex = ?",
+                    (pub_norm,),
+                ).fetchone()
+                if approver_row is None:
+                    err_msg = f"Unknown approver public key {pub_norm[:12]}..."
+                    self._emit_or_defer_rejection(summary, err_msg, deferred)
+                    raise EvidenceSignatureError(err_msg)
+                if approver_row["revoked"] == 1:
+                    err_msg = f"Revoked approver public key {pub_norm[:12]}... rejected"
+                    self._emit_or_defer_rejection(summary, err_msg, deferred)
+                    raise KeyRevokedError(err_msg)
+
+                msg = rollback_message(oid, str(order_row["order_digest"]), clean_reason)
+                try:
+                    verify_ed25519_signature(pub_norm, msg, signature_hex)
+                except (EvidenceSignatureError, TypeError) as exc:
+                    self._emit_or_defer_rejection(summary, str(exc), deferred)
+                    raise
+
+                current_state = order_row["containment_status"] or (
+                    "applied" if order_row["status"] == "executed" else "pending"
+                )
+                if current_state != "applied":
+                    err_msg = (
+                        f"Cannot roll back order {oid!r}: containment status is "
+                        f"{current_state!r} (expected 'applied')"
+                    )
+                    self._emit_or_defer_rejection(summary, err_msg, deferred)
+                    raise GatewayValidationError(err_msg)
+
+                self._conn.execute(
+                    """
+                    UPDATE orders
+                    SET containment_status = 'rolled_back',
+                        rolled_back_at = ?,
+                        rollback_reason = ?
+                    WHERE order_id = ?
+                    """,
+                    (ts, clean_reason, oid),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO rollback_ledger (
+                        rollback_id, order_id, target_id, tenant_id, action,
+                        approver_pubkey_hex, signature_hex, reason,
+                        transition_status, transitioned_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'rolled_back', ?)
+                    """,
+                    (
+                        rollback_id,
+                        oid,
+                        order_row["target_id"],
+                        order_row["tenant_id"],
+                        order_row["action"],
+                        pub_norm,
+                        signature_hex.strip().lower(),
+                        clean_reason,
+                        ts,
+                    ),
+                )
+        finally:
+            self._flush_deferred_rejections(deferred)
+
+        receipt_body: dict[str, Any] = {
+            "schema": "audit_receipt_v1",
+            "sig_alg": DEFAULT_SIG_ALG,
+            "rollback_id": rollback_id,
+            "order_id": oid,
+            "tenant_id": order_row["tenant_id"],
+            "target_id": order_row["target_id"],
+            "action": f"rollback:{order_row['action']}",
+            "previous_status": "applied",
+            "status": "rolled_back",
+            "containment_status": "rolled_back",
+            "approver_pubkey_hex": pub_norm,
+            "reason": clean_reason,
+            "rolled_back_at": ts,
+            "consumes_blast_radius_cap": False,
+        }
+        receipt_digest = hashlib.sha256(
+            json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode(
+                "ascii"
+            )
+        ).hexdigest()
+        receipt: dict[str, Any] = {**receipt_body, "receipt_sha256": receipt_digest}
+
+        if executor is not None:
+            if self.in_transaction:
+                raise RuntimeError("Executor callback must never run inside DB tx")
+            callback_result = executor(dict(receipt))
+            receipt["executor_result"] = callback_result
+
+        return receipt
+
+    def expire_stale_containments(
+        self,
+        *,
+        now_ts: int | None = None,
+        executor: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Auto-expire applied containments whose TTL has elapsed (cap-free)."""
+        ts = self._now(now_ts)
+        expired_items: list[dict[str, Any]] = []
+        with self._write_tx():
+            due_rows = self._conn.execute(
+                """
+                SELECT order_id, tenant_id, target_id, action,
+                       ttl_seconds, containment_expires_at
+                FROM orders
+                WHERE containment_status = 'applied'
+                  AND containment_expires_at IS NOT NULL
+                  AND containment_expires_at <= ?
+                ORDER BY containment_expires_at, order_id
+                """,
+                (ts,),
+            ).fetchall()
+            for due in due_rows:
+                exp_ts = int(due["containment_expires_at"])
+                if exp_ts <= ts:
+                    oid = str(due["order_id"])
+                    rollback_id = f"exp-{secrets.token_hex(8)}"
+                    reason = "ttl_expired"
+                    self._conn.execute(
+                        """
+                        UPDATE orders
+                        SET containment_status = 'expired',
+                            rolled_back_at = ?,
+                            rollback_reason = ?
+                        WHERE order_id = ? AND containment_status = 'applied'
+                        """,
+                        (ts, reason, oid),
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT INTO rollback_ledger (
+                            rollback_id, order_id, target_id, tenant_id, action,
+                            approver_pubkey_hex, signature_hex, reason,
+                            transition_status, transitioned_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, 'expired', ?)
+                        """,
+                        (
+                            rollback_id,
+                            oid,
+                            due["target_id"],
+                            due["tenant_id"],
+                            due["action"],
+                            reason,
+                            ts,
+                        ),
+                    )
+                    body: dict[str, Any] = {
+                        "schema": "audit_receipt_v1",
+                        "sig_alg": DEFAULT_SIG_ALG,
+                        "rollback_id": rollback_id,
+                        "order_id": oid,
+                        "tenant_id": due["tenant_id"],
+                        "target_id": due["target_id"],
+                        "action": f"expire:{due['action']}",
+                        "previous_status": "applied",
+                        "status": "expired",
+                        "containment_status": "expired",
+                        "ttl_seconds": (
+                            int(due["ttl_seconds"])
+                            if due["ttl_seconds"] is not None
+                            else None
+                        ),
+                        "expires_at": exp_ts,
+                        "expired_at": ts,
+                        "reason": reason,
+                        "consumes_blast_radius_cap": False,
+                    }
+                    digest = hashlib.sha256(
+                        json.dumps(body, sort_keys=True, separators=(",", ":")).encode(
+                            "ascii"
+                        )
+                    ).hexdigest()
+                    expired_items.append({**body, "receipt_sha256": digest})
+
+        if executor is not None:
+            if self.in_transaction:
+                raise RuntimeError("Executor callback must never run inside DB tx")
+            for item in expired_items:
+                item["executor_result"] = executor(dict(item))
+
+        return expired_items
 
     def record_failed_run(
         self,

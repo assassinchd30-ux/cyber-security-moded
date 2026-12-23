@@ -12,6 +12,7 @@ SUBCOMMANDS: tuple[str, ...] = (
     "alerts",
     "heartbeat",
     "coverage",
+    "deception",
     "replay",
     "feedback",
     "inventory",

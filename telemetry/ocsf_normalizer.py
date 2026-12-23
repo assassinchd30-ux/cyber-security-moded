@@ -483,6 +483,17 @@ def normalize_zeek(record: Mapping[str, Any]) -> dict[str, Any]:
         network["http_method"] = str(record["method"])
     if record.get("uri"):
         network["http_uri"] = str(record["uri"])
+    for ja4_key in ("ja4", "ja4s", "ja4ssh"):
+        ja4_val = record.get(ja4_key)
+        if isinstance(ja4_val, str) and ja4_val.strip():
+            network[ja4_key] = ja4_val.strip()
+    for sub_name in ("tls", "ssh"):
+        sub_obj = record.get(sub_name)
+        if isinstance(sub_obj, Mapping):
+            for ja4_key in ("ja4", "ja4s", "ja4ssh"):
+                ja4_val = sub_obj.get(ja4_key)
+                if isinstance(ja4_val, str) and ja4_val.strip():
+                    network.setdefault(ja4_key, ja4_val.strip())
     event["network"] = network
 
     event["entities"] = _dedupe_entities(
@@ -579,8 +590,22 @@ def normalize_suricata(record: Mapping[str, Any]) -> dict[str, Any]:
             dst["domain"] = str(domain)
         event["dst_endpoint"] = dst
 
+    suricata_net: dict[str, Any] = {}
     if record.get("proto"):
-        event["network"] = {"protocol": str(record["proto"]).lower()}
+        suricata_net["protocol"] = str(record["proto"]).lower()
+    for ja4_key in ("ja4", "ja4s", "ja4ssh"):
+        ja4_val = record.get(ja4_key)
+        if isinstance(ja4_val, str) and ja4_val.strip():
+            suricata_net[ja4_key] = ja4_val.strip()
+    for sub_name in ("tls", "ssh"):
+        sub_obj = record.get(sub_name)
+        if isinstance(sub_obj, Mapping):
+            for ja4_key in ("ja4", "ja4s", "ja4ssh"):
+                ja4_val = sub_obj.get(ja4_key)
+                if isinstance(ja4_val, str) and ja4_val.strip():
+                    suricata_net.setdefault(ja4_key, ja4_val.strip())
+    if suricata_net:
+        event["network"] = suricata_net
 
     sig_id = alert.get("signature_id")
     if event_type == "alert" and alert:

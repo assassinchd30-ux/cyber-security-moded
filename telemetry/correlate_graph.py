@@ -5,11 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import duckdb
+
+from gateway.durable_gateway import (
+    PROTECTED_ASSET_CLASSES,
+    CompositeRiskScore,
+    extract_protected_classes,
+)
 
 
 def extract_entities(event: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -363,6 +370,292 @@ def build_entity_subgraph(
         }
     finally:
         con.close()
+
+
+def _policy_matches_classes(
+    node_id: str,
+    asset_policies: Mapping[str, Mapping[str, Any]] | None,
+    target_classes: frozenset[str],
+) -> list[str]:
+    if not asset_policies:
+        return []
+    raw_value = node_id.split(":", 1)[1] if ":" in node_id else node_id
+    meta = asset_policies.get(node_id) or asset_policies.get(raw_value)
+    if meta is None:
+        return []
+    classes = extract_protected_classes(meta)
+    return [cls for cls in classes if cls in target_classes]
+
+
+def _resolve_graph_node(
+    candidate: str,
+    all_nodes: set[str],
+) -> str | None:
+    if candidate in all_nodes:
+        return candidate
+    suffix = f":{candidate}"
+    matches = sorted(n for n in all_nodes if n.endswith(suffix))
+    if matches:
+        return matches[0]
+    return None
+
+
+def _edmonds_karp_min_vertex_cut(
+    adj: Mapping[str, set[str]],
+    entry_set: set[str],
+    target_set: set[str],
+) -> tuple[int, list[str], bool]:
+    """Solve exact minimum vertex cut via unit-capacity vertex-splitting max-flow."""
+    direct_exposure = any(
+        bool(adj.get(src, set()) & target_set) for src in entry_set
+    )
+    if not entry_set or not target_set:
+        return 0, [], False
+
+    inf = len(adj) + 10
+    super_src = "__SUPER_SRC__"
+    super_snk = "__SUPER_SNK__"
+    cap: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+
+    def _add_edge(u: str, v: str, c: int) -> None:
+        cap[u][v] += c
+        cap[v].setdefault(u, 0)
+
+    nodes = sorted(adj.keys())
+    for v in nodes:
+        v_in = f"in:{v}"
+        v_out = f"out:{v}"
+        # Infinite internal capacity on entry/crown-jewel nodes so cut selects
+        # intermediate choke-point vertices separating them.
+        inner_cap = inf if (v in entry_set or v in target_set) else 1
+        _add_edge(v_in, v_out, inner_cap)
+        if v in entry_set:
+            _add_edge(super_src, v_in, inf)
+        if v in target_set:
+            _add_edge(v_out, super_snk, inf)
+
+    for u in nodes:
+        for v in sorted(adj[u]):
+            _add_edge(f"out:{u}", f"in:{v}", inf)
+
+    if direct_exposure:
+        # Remove direct entry->target edges for intermediate choke-point reporting
+        # while flagging direct_exposure=True.
+        return 0, [], True
+
+    while True:
+        parent: dict[str, str | None] = {super_src: None}
+        q: deque[str] = deque([super_src])
+        while q and super_snk not in parent:
+            cur = q.popleft()
+            for nxt, resid in cap[cur].items():
+                if resid > 0 and nxt not in parent:
+                    parent[nxt] = cur
+                    q.append(nxt)
+        if super_snk not in parent:
+            break
+        bottleneck = inf
+        step = super_snk
+        while parent[step] is not None:
+            prev = parent[step]
+            assert prev is not None
+            bottleneck = min(bottleneck, cap[prev][step])
+            step = prev
+        step = super_snk
+        while parent[step] is not None:
+            prev = parent[step]
+            assert prev is not None
+            cap[prev][step] -= bottleneck
+            cap[step][prev] += bottleneck
+            step = prev
+
+    # Residual reachability from super_src identifies saturated intermediate vertices.
+    reachable: set[str] = {super_src}
+    rq: deque[str] = deque([super_src])
+    while rq:
+        cur = rq.popleft()
+        for nxt, resid in cap[cur].items():
+            if resid > 0 and nxt not in reachable:
+                reachable.add(nxt)
+                rq.append(nxt)
+
+    cut_vertices = sorted(
+        v
+        for v in nodes
+        if v not in entry_set
+        and v not in target_set
+        and f"in:{v}" in reachable
+        and f"out:{v}" not in reachable
+    )
+    return len(cut_vertices), cut_vertices, False
+
+
+def find_attack_choke_points(
+    subgraph: Mapping[str, Any],
+    *,
+    entry_nodes: Sequence[str],
+    asset_policies: Mapping[str, Mapping[str, Any]] | None = None,
+    crown_jewel_classes: frozenset[str] = frozenset(
+        {"domain_controller", "ot_ics", "safety_critical"}
+    ),
+) -> dict[str, Any]:
+    """Find shortest paths and minimum-cut choke points toward crown jewels."""
+    if not isinstance(subgraph, Mapping):
+        raise TypeError("subgraph must be a mapping")
+    adj: dict[str, set[str]] = defaultdict(set)
+    all_nodes: set[str] = set()
+
+    for node in subgraph.get("nodes", ()):
+        if isinstance(node, Mapping) and node.get("id"):
+            nid = str(node["id"])
+            all_nodes.add(nid)
+            adj.setdefault(nid, set())
+    for edge in subgraph.get("edges", ()):
+        if isinstance(edge, Mapping) and edge.get("src") and edge.get("dst"):
+            src = str(edge["src"])
+            dst = str(edge["dst"])
+            all_nodes.add(src)
+            all_nodes.add(dst)
+            adj[src].add(dst)
+            adj[dst].add(src)
+
+    resolved_entries = sorted(
+        {
+            resolved
+            for raw in entry_nodes
+            if (resolved := _resolve_graph_node(str(raw).strip(), all_nodes))
+            is not None
+        }
+    )
+    crown_jewels = sorted(
+        nid
+        for nid in all_nodes
+        if _policy_matches_classes(nid, asset_policies, crown_jewel_classes)
+    )
+    entry_set = set(resolved_entries)
+    jewel_set = set(crown_jewels)
+
+    shortest_paths: list[list[str]] = []
+    reachable_jewels: set[str] = set()
+    centrality: dict[str, int] = defaultdict(int)
+
+    for start in resolved_entries:
+        queue: deque[list[str]] = deque([[start]])
+        visited: set[str] = {start}
+        while queue:
+            path = queue.popleft()
+            cur = path[-1]
+            if cur in jewel_set and cur != start:
+                shortest_paths.append(path)
+                reachable_jewels.add(cur)
+                for mid in path[1:-1]:
+                    centrality[mid] += 1
+                continue
+            for nxt in sorted(adj.get(cur, set())):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append([*path, nxt])
+
+    min_cut_size, choke_points, direct_exposure = _edmonds_karp_min_vertex_cut(
+        adj,
+        entry_set,
+        reachable_jewels,
+    )
+    return {
+        "schema": "attack_choke_points_v1",
+        "entry_nodes": resolved_entries,
+        "crown_jewels": crown_jewels,
+        "reachable_crown_jewels": sorted(reachable_jewels),
+        "shortest_paths": shortest_paths,
+        "min_cut_size": min_cut_size,
+        "choke_points": choke_points,
+        "direct_exposure": direct_exposure,
+        "path_centrality": dict(sorted(centrality.items())),
+    }
+
+
+def simulate_dependency_blast_radius(
+    target_node: str,
+    dependency_edges: Sequence[Any],
+    *,
+    asset_policies: Mapping[str, Mapping[str, Any]] | None = None,
+    base_model_confidence: float = 0.5,
+    entropy_anomaly: float = 0.0,
+    prompt_injection_risk: float = 0.0,
+    max_fanout_scale: int = 10,
+    escalation_threshold: float = 0.70,
+) -> dict[str, Any]:
+    """Compute downstream fan-out and feed escalation-only CompositeRiskScore."""
+    if not isinstance(target_node, str) or not target_node.strip():
+        raise ValueError("target_node must be a non-empty string")
+    if (
+        isinstance(max_fanout_scale, bool)
+        or not isinstance(max_fanout_scale, int)
+        or max_fanout_scale < 1
+    ):
+        raise ValueError("max_fanout_scale must be a strict int >= 1")
+
+    root = target_node.strip()
+    adj: dict[str, set[str]] = defaultdict(set)
+    for edge in dependency_edges:
+        if isinstance(edge, Mapping):
+            provider = str(edge.get("provider") or edge.get("src") or "").strip()
+            dependent = str(edge.get("dependent") or edge.get("dst") or "").strip()
+        elif isinstance(edge, (tuple, list)) and len(edge) == 2:
+            provider = str(edge[0]).strip()
+            dependent = str(edge[1]).strip()
+        else:
+            raise ValueError(f"Unsupported dependency edge format: {edge!r}")
+        if provider and dependent:
+            adj[provider].add(dependent)
+
+    direct_deps = sorted(adj.get(root, set()))
+    visited: set[str] = {root}
+    queue: deque[str] = deque(direct_deps)
+    impacted: set[str] = set()
+    while queue:
+        cur = queue.popleft()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        impacted.add(cur)
+        for nxt in sorted(adj.get(cur, set())):
+            if nxt not in visited:
+                queue.append(nxt)
+
+    impacted_sorted = sorted(impacted)
+    impacted_protected = sorted(
+        node
+        for node in impacted_sorted
+        if _policy_matches_classes(node, asset_policies, PROTECTED_ASSET_CLASSES)
+    )
+    fanout = len(impacted_sorted)
+    criticality = min(1.0, fanout / float(max_fanout_scale))
+    if impacted_protected:
+        criticality = max(criticality, 0.9)
+    criticality = round(criticality, 6)
+
+    risk = CompositeRiskScore(
+        model_confidence=base_model_confidence,
+        entropy_anomaly=entropy_anomaly,
+        asset_criticality=criticality,
+        prompt_injection_risk=prompt_injection_risk,
+    )
+    escalation = risk.evaluate_escalation(
+        base_decision="ALLOW",
+        escalation_threshold=escalation_threshold,
+    )
+    return {
+        "schema": "dependency_blast_radius_v1",
+        "target_node": root,
+        "direct_dependents": direct_deps,
+        "impacted_services": impacted_sorted,
+        "fanout_count": fanout,
+        "impacted_protected_assets": impacted_protected,
+        "derived_asset_criticality": criticality,
+        "composite_risk_score": risk.score,
+        "escalation_eval": escalation,
+    }
 
 
 def _load_events(path: Path) -> list[dict[str, Any]]:
