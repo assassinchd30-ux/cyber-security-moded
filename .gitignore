@@ -1,0 +1,25 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Raw and generated datasets
+data/raw_open/
+data/splits/
+
+# Model artifacts & logs
+models/
+logs/
+*.safetensors
+*.pt
+*.gguf
+
+# Databases
+*.db
+*.duckdb
+*.duckdb.wal
+
+# Environment secrets
+.env
