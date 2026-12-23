@@ -1,0 +1,32 @@
+# PROTOTYPE / LAB reference template — strictly offline batch checks.
+[Unit]
+Description=Defense Ops Offline Coverage, Replay, Feedback, and Patch Checks
+Documentation=file:///opt/cyber-security-moded/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=defense-ops
+Group=defense-ops
+WorkingDirectory=/opt/cyber-security-moded
+ExecStart=/usr/bin/python3 -m defense_ops.coverage --expected /var/lib/defense-ops/state/expected_hosts.json --observed /var/lib/defense-ops/state/observed_hosts.jsonl --min-coverage 1.0 --alert-jsonl /var/log/defense-ops/alerts.jsonl
+ExecStartPost=/usr/bin/python3 -m defense_ops.patching --input /var/lib/defense-ops/state/vuln_backlog.json --alert-jsonl /var/log/defense-ops/alerts.jsonl
+
+# Hardened sandboxing (strictly offline: PrivateNetwork=true)
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateNetwork=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/defense-ops/state /var/log/defense-ops
+UMask=0077

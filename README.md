@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestones 1–8 establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, an end-to-end offline runner, a hard same-format OCSF + prompt-injection benchmark, a stateful red-team judge (`13`-hole `--selftest`), and a 6-stage offline self-hardening loop with `QuarantineQueue` routing (**97/97 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–8b establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2, gVisor-ready sandbox verification, read-only Tier-3 role contracts, an end-to-end offline runner, a hard same-format OCSF + prompt-injection benchmark, a stateful red-team judge (`13`-hole `--selftest`), a 6-stage offline self-hardening loop with `QuarantineQueue` routing, and the Python-stdlib-only `defense_ops/` operational suite (7 operational modules, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **116/116 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -43,7 +43,9 @@ Milestones 1–8 establish deterministic local foundations, offline Rev C govern
 ├── colab/
 │   ├── train_l1_guardrail.py       # Layer 1 ModernBERT-large L4 (bf16, no FP8) trainer
 │   └── train_l2_triage_a100.py     # Layer 2 SOC triage QLoRA trainer (bf16 + 4-bit, no FP8)
-└── tests/                          # Synthetic unit, red-team, E2E, eval, and hardening suite (97/97 passing)
+├── defense_ops/                    # Stdlib-only operational add-ons (7 modules + alerts/common, exit codes 0/1/2, 6 audit fixes)
+├── deploy/                         # Hardened systemd unit/timer templates & synthetic heartbeat Sigma rule
+└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, and defense_ops suite (116/116 passing)
 ```
 
 ## Verified Lab Results
@@ -84,11 +86,15 @@ python3 -m evals.gateway_redteam --selftest --seed 42
 
 # 8. Run 6-stage offline self-hardening loop (writes logs/self_hardening/report.json)
 python3 -m evals.self_hardening_loop --seed 42
+
+# 9. Run stdlib-only defense_ops operational add-ons (exit codes: 0 ok, 1 problem, 2 error)
+python3 -m defense_ops --help
+python3 -m defense_ops.heartbeat --emit-canary hb-demo-1
 ```
 
 ## Local Verification
 
-Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **97/97 tests passing**):
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **116/116 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile

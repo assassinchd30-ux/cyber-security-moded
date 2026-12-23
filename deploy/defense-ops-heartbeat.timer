@@ -1,0 +1,13 @@
+# PROTOTYPE / LAB reference template — runs heartbeat check every 5 minutes.
+[Unit]
+Description=Run Defense Ops Pipeline Heartbeat Check every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
+Persistent=true
+Unit=defense-ops-heartbeat.service
+
+[Install]
+WantedBy=timers.target

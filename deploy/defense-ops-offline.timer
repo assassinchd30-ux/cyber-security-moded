@@ -1,0 +1,13 @@
+# PROTOTYPE / LAB reference template — runs offline defense_ops batch jobs hourly.
+[Unit]
+Description=Run Defense Ops Offline Batch Checks hourly
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=60s
+Persistent=true
+Unit=defense-ops-offline.service
+
+[Install]
+WantedBy=timers.target

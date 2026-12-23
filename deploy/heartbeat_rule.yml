@@ -1,0 +1,24 @@
+title: Defense Ops Synthetic Pipeline Heartbeat Canary
+id: 00000000-0000-4000-8000-0000000008b1
+status: experimental
+description: |
+  PROTOTYPE / LAB defensive detection rule matching synthetic defense_ops
+  heartbeat canary events so end-to-end telemetry ingestion and queue latency
+  can be verified continuously using RFC 5737 / .invalid indicators only.
+author: cyber-security-moded (lab template)
+date: 2026-12-23
+logsource:
+  category: pipeline_telemetry
+  product: cyber_security_moded
+detection:
+  selection:
+    event_type: defense_ops_heartbeat
+    host: canary-01.lab.invalid
+    source_ip: 192.0.2.10
+  condition: selection
+falsepositives:
+  - None expected outside scheduled synthetic heartbeat probes
+level: informational
+tags:
+  - defense.ops.heartbeat
+  - lab.synthetic

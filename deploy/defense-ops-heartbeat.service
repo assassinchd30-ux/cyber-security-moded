@@ -1,0 +1,31 @@
+# PROTOTYPE / LAB reference template — do not deploy without hardening review.
+[Unit]
+Description=Defense Ops Synthetic Pipeline Heartbeat Check (offline lab)
+Documentation=file:///opt/cyber-security-moded/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=defense-ops
+Group=defense-ops
+WorkingDirectory=/opt/cyber-security-moded
+ExecStart=/usr/bin/python3 -m defense_ops.heartbeat --sent /var/lib/defense-ops/state/heartbeat_sent.jsonl --queued /var/lib/defense-ops/state/heartbeat_queued.jsonl --max-latency 300 --max-age 900 --alert-jsonl /var/log/defense-ops/alerts.jsonl
+
+# Hardened sandboxing (offline job: no network access allowed)
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateNetwork=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/defense-ops/state /var/log/defense-ops
+UMask=0077
