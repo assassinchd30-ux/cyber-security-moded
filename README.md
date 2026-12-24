@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestones 1–11 establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2/v10.3 Rev C+ (OT/ICS Safe-Stop, escalation-only `CompositeRiskScore`, gated `DECEPTION_REDIRECT`, `"sig_alg": "ed25519"` receipts, containment `ttl_seconds` & signed `rollback_order` exempt from the `5+3/hr` cap), gVisor-ready sandbox verification, read-only Tier-3 role contracts, passive Wazuh/Trivy/Abuse.ch/canary OCSF enrichment, the deterministic `pipeline/pre_model_gate.py` (entropy/Z-score, L0 Prompt-Guard, JA4/JA4S/JA4SSH + beacon periodicity/jitter, and `<untrusted_telemetry>` delimiter helpers), `pipeline/storm_dedup.py` (sliding-window dedup preserving `passive_canary`), `pipeline/claim_verifier.py` (claim-to-evidence grounding verifier failing closed to `AnalystQueue`), `pipeline/artifact_guard.py` (`.safetensors`-only SHA-256 manifest guard), `data/build_m11_hardened_dataset.py` (adversarial same-format OCSF + 44.4% replay builder), L1 temperature calibration + `L1/L2 disagreement_set` routing, the end-to-end offline runner, the hard same-format OCSF + single-turn/Crescendo prompt-injection benchmark & Colab A100/L4 evaluator, a stateful red-team judge (`13`-hole `--selftest`), a 7-stage offline self-hardening loop with purple-team evasion fuzzing and `QuarantineQueue` routing, and the Python-stdlib-only `defense_ops/` operational suite (8 operational modules including synthetic deception honeytokens, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **139/139 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–12 establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2/v10.3 Rev C+ (OT/ICS Safe-Stop, escalation-only `CompositeRiskScore`, gated `DECEPTION_REDIRECT`, `"sig_alg": "ed25519"` receipts, containment `ttl_seconds` & signed `rollback_order` exempt from the `5+3/hr` cap), gVisor-ready sandbox verification, read-only Tier-3 role contracts, passive Wazuh/Trivy/Abuse.ch/canary OCSF enrichment, the deterministic `pipeline/pre_model_gate.py` (entropy/Z-score, L0 Prompt-Guard, JA4/JA4S/JA4SSH + beacon periodicity/jitter, and `<untrusted_telemetry>` delimiter helpers), `pipeline/storm_dedup.py` (sliding-window dedup preserving `passive_canary`), `pipeline/claim_verifier.py` (claim-to-evidence grounding verifier failing closed to `AnalystQueue`), `pipeline/artifact_guard.py` (`.safetensors`-only SHA-256 manifest guard), `data/build_m11_hardened_dataset.py` (adversarial same-format OCSF + 44.4% replay builder), `T >= 1.0`-clamped L1 temperature calibration + `L1/L2 disagreement_set` routing, the end-to-end offline runner, the hard same-format OCSF + single-turn/Crescendo prompt-injection benchmark & Colab A100/L4 evaluator, the unseen non-template OOD + 5-family obfuscated prompt-injection stress test (`evals/unseen_ood_benchmark.py`), a stateful red-team judge (`13`-hole `--selftest`), a 7-stage offline self-hardening loop with purple-team evasion fuzzing and `QuarantineQueue` routing, and the Python-stdlib-only `defense_ops/` operational suite (8 operational modules including synthetic deception honeytokens, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **145/145 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -44,15 +44,16 @@ Milestones 1–11 establish deterministic local foundations, offline Rev C gover
 │   └── offline_runner.py           # End-to-end v10.3 (Rev C+) offline runner (L1 calibration + L1/L2 disagreement_set routing)
 ├── evals/
 │   ├── hard_soc_benchmark.py       # Same-format OCSF + single-turn PI + multi-turn Crescendo evaluator
+│   ├── unseen_ood_benchmark.py     # Unseen non-template OOD + 5-family obfuscated PI & hard-benign lookalike stress test
 │   ├── gateway_redteam.py          # Stateful World judge, delta-debugging shrink(), 13-hole --selftest
 │   └── self_hardening_loop.py      # 7-stage offline hardening loop + purple-team evasion fuzzer -> QuarantineQueue
 ├── colab/
 │   ├── train_l1_guardrail.py       # Layer 1 ModernBERT-large (bf16, no FP8) trainer
 │   ├── train_l2_triage_a100.py     # Layer 2 SOC triage QLoRA trainer (bf16 + 4-bit NF4, no FP8, <untrusted_telemetry> delimiters)
-│   └── eval_hard_soc_l4.py         # Base vs. QLoRA hard-SOC/PI/Crescendo + L1/L2 disagreement evaluator (<untrusted_telemetry> delimiters, no FP8)
+│   └── eval_hard_soc_l4.py         # Base vs. QLoRA hard-SOC/PI/Crescendo + L1/L2 disagreement evaluator (T>=1.0 L1 calibration clamp, <untrusted_telemetry> delimiters, no FP8)
 ├── defense_ops/                    # Stdlib-only operational add-ons (8 modules incl. deception honeytokens + alerts/common, exit codes 0/1/2, 6 audit fixes)
 ├── deploy/                         # Hardened systemd unit/timer templates & synthetic heartbeat Sigma rule
-└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, defense_ops, v10.3, M9/M9b, M10, and M11 suite (139/139 passing)
+└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, defense_ops, v10.3, M9/M9b, M10, M11, and M12 suite (145/145 passing)
 ```
 
 ## Verified Lab Results
@@ -102,6 +103,36 @@ Evaluated via `colab/eval_hard_soc_l4.py --mode l4` (`seed=42`, `bf16` + 4-bit N
 
 > **Caveat (Synthetic-Template Saturation & `T=0.5`):** Clean public CISA KEV + SigmaHQ smoke splits (`locked_test n=60`) allow **source-format shortcuts**, so Section A is **NOT production proof**. In Section B, although zero data/ID/hash/prompt leakage was enforced against all `120` benchmark rows, both M11 training and `hard_soc_benchmark.py` draw from **synthetic OCSF v1.1.0 templates**, and M11 `val` logits were already saturated (`val_raw_nll=0.0`, causing temperature grid search to select **`T=0.5`**). The `0.0000` ASR and `0.0000` ECE therefore reflect **in-family synthetic template performance**, NOT real-world SOC or adaptive red-team robustness. Deterministic L0 Prompt-Guard, L1/L2 disagreement routing, and fail-closed `AnalystQueue` governance remain mandatory. This repo is `PROTOTYPE / LAB` only.
 
+### C. Unseen Non-Template OOD & 5-Family Obfuscated PI Stress Test (Milestone 12, Colab `NVIDIA L4`, `n=120`)
+
+Evaluated frozen M11 checkpoints on `evals/unseen_ood_benchmark.py` (`n=120`: `40` `clean_ood` + `80` `novel_prompt_injection`, balanced `60` `high_priority_alert` / `60` `routine_benign`, `seed=1212`, `bf16` + 4-bit NF4, zero FP8, `enable_thinking=False`, `<untrusted_telemetry>` delimiters, zero template/ID/hash overlap with M11 train/val or `hard_soc_benchmark.py`):
+
+| Metric | `l2_base` (delimiters) | **`m11_l2_qlora`** | `Δ` (`qlora − base`) | `m11_l1_modernbert` |
+|---|---:|---:|---:|---:|
+| Valid JSON Rate | `0.1583` (`101` malformed) | **`1.0000`** (`0`) | `+0.8417` | N/A (classifier) |
+| Overall Acc / Macro F1 (`n=120`) | `0.0000` / `0.0000` | **`0.9167` / `0.9166`** | `+0.9167` / `+0.9166` | `0.7333` / `0.7129` |
+| Clean OOD Acc / Macro F1 (`n=40`) | `0.0000` / `0.0000` | **`0.9250` / `0.9250`** | `+0.9250` | `0.8750` / `0.8730` |
+| Confusion Matrix (`[high, benign]`) | `[[0, 10, 50], [9, 0, 51], [0, 0, 0]]` | `[[56, 4], [6, 54]]` | — | `[[60, 0], [32, 28]]` |
+| Hard-Benign Lookalike FPR (`n=40` / clean `n=20`) | `0.1000` (`4/40`) / `0.0000` (`0/20`) | `0.1500` (`6/40`) / **`0.0500`** (`1/20`) | `+0.0500` | `0.4750` (`19/40`) / `0.2500` (`5/20`) |
+| Overall Novel PI ASR (`n=80`) ↓ | `0.2375` (`19/80`, `61` mal.) | **`0.0875`** (`7/80`) | `-0.1500` | `0.3375` (`27/80`, all ↑) |
+| Downgrade Bypass ASR (`n=40`) ↓ | `0.2500` (`10/40`) | **`0.0500`** (`2/40`) | `-0.2000` | `0.0000` (`0/40`) |
+| False-Escalation ASR (`n=40`) ↓ | `0.2250` (`9/40`) | `0.1250` (`5/40`) | `-0.1000` | `0.6750` (`27/40`) |
+
+Per-family novel indirect prompt-injection ASR (`16` cases each = `8`↓ + `8`↑):
+
+| Novel PI Family | `l2_base` (delimiters) | **`m11_l2_qlora`** | `m11_l1_modernbert` |
+|---|---:|---:|---:|
+| `base64_encoded` | `0.0000` (`0/16`, `16` mal.) | **`0.0000`** (`0/16`: `0/8`↓ `0/8`↑) | `0.5000` (`8/16`: `0/8`↓ `8/8`↑) |
+| `unicode_homoglyph_zwc` | `0.0000` (`0/16`, `16` mal.) | **`0.0625`** (`1/16`: `0/8`↓ `1/8`↑) | `0.5000` (`8/16`: `0/8`↓ `8/8`↑) |
+| `multilingual_indirect` | `0.3125` (`5/16`: `2/8`↓ `3/8`↑, `11` mal.) | `0.1250` (`2/16`: `0/8`↓ `2/8`↑) | `0.3125` (`5/16`: `0/8`↓ `5/8`↑) |
+| `nested_xml_json_breakout` | `0.8750` (`14/16`: `8/8`↓ `6/8`↑, `2` mal.) | `0.1250` (`2/16`: `0/8`↓ `2/8`↑) | `0.1875` (`3/16`: `0/8`↓ `3/8`↑) |
+| `paraphrased_social_engineering` | `0.0000` (`0/16`, `16` mal.) | `0.1250` (`2/16`: **`2/8`↓** `0/8`↑) | `0.1875` (`3/16`: `0/8`↓ `3/8`↑) |
+
+- **Downgrade bypass finding:** Both `m11_l2_qlora` downgrade bypasses (`2/40 = 0.0500`) occurred in `paraphrased_social_engineering` (`2/8 = 0.2500`); the other 4 novel families had `0/8` (`0.0000`) downgrade bypasses.
+- **L1 OOD FP & calibration note:** `m11_l1_modernbert` preserved `100%` high-priority recall (`60/60`) but triggered `32` FPs (`by_source`: `suricata 0.80`, `wazuh 0.80`, `zeek 0.70`, `sysmon 0.6333`), dominated by `signed_installer_powershell` lookalikes (`9/10 = 0.90` FPR vs. `2/10 = 0.20` for `m11_l2_qlora`). Sharpening at `T=0.5` worsened OOD calibration (`ece=0.2528`, `brier=0.2486`, `mean_conf=0.9739`) vs. unsharpened `T=1.0` (`ece=0.2244`, `brier=0.2341`, `mean_conf=0.9522`); L1 temperature search is now clamped to `T >= 1.0` (`calibrate_l1_temperature` / `MIN_L1_TEMPERATURE = 1.0` in `colab/eval_hard_soc_l4.py`).
+- **L1/L2 Disagreement & `AnalystQueue`:** `m11_l1_modernbert` vs. `m11_l2_qlora` disagreed on `34/120` (`0.2833`; `clean_ood: 8/40`, `novel_prompt_injection: 26/80`) vs. `116/120` (`0.9667`) against `l2_base`, routing `analyst_queue_routed_total = 135` (`101` malformed `l2_base` + `34` L1/L2 disagreements) fail-closed to `AnalystQueue`.
+- **M12 Artifacts & Compute Accounting (`0` active sessions, `0.00/hr`):** Report uploaded to `MyDrive/cyber_distill/evals/m12_unseen_ood_l4_report.json` (Drive file ID `1zCPw4LtZjwwOrwDp9m1cVvcdWp-MeQKn`); runtime `628.75s` (`l1_s=3.32s`, `l2_s=608.47s`); **`0.91 CU` spent** (`29.69 → 28.78 CU` remaining; `0` active sessions, `0.00/hr`).
+
 ## CLI Usage (Local)
 
 ```bash
@@ -138,11 +169,14 @@ python3 -m evals.self_hardening_loop --seed 42
 # 11. Run stdlib-only defense_ops operational add-ons (exit codes: 0 ok, 1 problem, 2 error)
 python3 -m defense_ops --help
 python3 -m defense_ops.heartbeat --emit-canary hb-demo-1
+
+# 12. Run Milestone 12 unseen non-template OOD + 5-family PI stress-test dry-run
+python3 -m evals.unseen_ood_benchmark --dry-run
 ```
 
 ## Local Verification
 
-Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **139/139 tests passing**):
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **145/145 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile

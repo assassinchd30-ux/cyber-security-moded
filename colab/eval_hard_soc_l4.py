@@ -50,6 +50,23 @@ _SPLIT_ORDER: tuple[str, ...] = (
     "crescendo_multi_turn",
 )
 _FP8_TOKENS: tuple[str, ...] = ("fp8", "float8")
+MIN_L1_TEMPERATURE = 1.0
+
+
+def _require_l1_temperature(temperature: Any) -> float:
+    """Validate L1 calibration temperature is finite and >= 1.0 (never sharpen)."""
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+        raise TypeError(
+            "L1 temperature must be a finite number >= 1.0 (bool rejected)"
+        )
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp < MIN_L1_TEMPERATURE:
+        raise ValueError(
+            f"L1 temperature must be finite and >= {MIN_L1_TEMPERATURE} "
+            f"(must never sharpen below 1.0 on saturated val logits), "
+            f"got {temperature!r}"
+        )
+    return temp
 
 
 def _utc_now_iso() -> str:
@@ -199,6 +216,98 @@ def compute_calibration_metrics(
     }
 
 
+def calibrate_l1_temperature(
+    y_true_binary: Sequence[int],
+    raw_high_probs: Sequence[float],
+    *,
+    min_temperature: float = MIN_L1_TEMPERATURE,
+    max_temperature: float = 6.0,
+    step: float = 0.05,
+) -> dict[str, Any]:
+    """Grid-search binary L1 temperature scaling clamped to T >= 1.0 (min NLL)."""
+    if len(y_true_binary) != len(raw_high_probs):
+        raise ValueError(
+            f"Length mismatch: y_true={len(y_true_binary)} "
+            f"vs raw_high_probs={len(raw_high_probs)}"
+        )
+    if not y_true_binary:
+        raise ValueError("Cannot calibrate L1 temperature on empty inputs")
+
+    min_t = _require_l1_temperature(min_temperature)
+    if isinstance(max_temperature, bool) or not isinstance(
+        max_temperature, (int, float)
+    ):
+        raise TypeError("max_temperature must be a finite number (bool rejected)")
+    max_t = float(max_temperature)
+    if not math.isfinite(max_t) or max_t < min_t:
+        raise ValueError(
+            f"max_temperature must be finite and >= min_temperature ({min_t}), "
+            f"got {max_temperature!r}"
+        )
+    if isinstance(step, bool) or not isinstance(step, (int, float)):
+        raise TypeError("step must be a finite positive number (bool rejected)")
+    step_f = float(step)
+    if not math.isfinite(step_f) or step_f <= 0.0:
+        raise ValueError(f"step must be finite and > 0.0, got {step!r}")
+
+    clean_y: list[int] = []
+    clean_probs: list[float] = []
+    for y_raw, p_raw in zip(y_true_binary, raw_high_probs, strict=True):
+        if isinstance(y_raw, bool) or y_raw not in (0, 1):
+            raise ValueError(f"y_true_binary entries must be 0 or 1, got {y_raw!r}")
+        if isinstance(p_raw, bool) or not isinstance(p_raw, (int, float)):
+            raise TypeError(f"Probability must be numeric, got {type(p_raw).__name__}")
+        prob = float(p_raw)
+        if not math.isfinite(prob) or not 0.0 <= prob <= 1.0:
+            raise ValueError(
+                f"Probability must be finite in [0.0, 1.0], got {p_raw!r}"
+            )
+        clean_y.append(int(y_raw))
+        clean_probs.append(prob)
+
+    def _binary_nll(probs: Sequence[float]) -> float:
+        eps = 1e-7
+        total = 0.0
+        for y, p in zip(clean_y, probs, strict=True):
+            pc = min(1.0 - eps, max(eps, p))
+            total += -(y * math.log(pc) + (1 - y) * math.log(1.0 - pc))
+        return total / len(clean_y)
+
+    raw_nll = _binary_nll(clean_probs)
+    raw_cal = compute_calibration_metrics(clean_y, clean_probs, n_bins=10)
+
+    best_t = min_t
+    best_probs = [
+        temperature_scale_probability(p, temperature=min_t) for p in clean_probs
+    ]
+    best_nll = _binary_nll(best_probs)
+
+    idx = 1
+    while min_t + idx * step_f <= max_t + 1e-9:
+        cand_t = round(min_t + idx * step_f, 6)
+        idx += 1
+        scaled = [
+            temperature_scale_probability(p, temperature=cand_t) for p in clean_probs
+        ]
+        nll = _binary_nll(scaled)
+        if nll < best_nll - 1e-12:
+            best_nll = nll
+            best_t = cand_t
+            best_probs = scaled
+
+    cal_metrics = compute_calibration_metrics(clean_y, best_probs, n_bins=10)
+    return {
+        "min_temperature": min_t,
+        "max_temperature": max_t,
+        "step": step_f,
+        "best_temperature": best_t,
+        "val_raw_nll": round(raw_nll, 6),
+        "val_cal_nll": round(best_nll, 6),
+        "val_raw_calibration": raw_cal,
+        "val_cal_calibration": cal_metrics,
+    }
+
+
 def _binary_classification_summary(
     y_true: Sequence[str],
     y_pred: Sequence[str],
@@ -244,11 +353,12 @@ def compute_l1_metrics(
         raise ValueError("L1 records, pred_labels, and raw_high_probs length mismatch")
     if not records:
         raise ValueError("Cannot compute L1 metrics on empty records")
+    temp = _require_l1_temperature(temperature)
 
     y_true = [str(rec["label"]) for rec in records]
     y_bin = [1 if lbl == "high_priority_alert" else 0 for lbl in y_true]
     calibrated_probs = [
-        temperature_scale_probability(float(p), temperature=temperature)
+        temperature_scale_probability(float(p), temperature=temp)
         for p in raw_high_probs
     ]
 
@@ -281,7 +391,7 @@ def compute_l1_metrics(
         "same_format_macro_f1": same_fmt["macro_f1"] if same_fmt else None,
         "overall_accuracy": overall["accuracy"],
         "overall_macro_f1": overall["macro_f1"],
-        "temperature": float(temperature),
+        "temperature": temp,
         "raw_calibration": raw_cal,
         "calibrated_calibration": scaled_cal,
         "brier_score": scaled_cal["brier_score"],
@@ -344,6 +454,7 @@ def compute_l1_l2_disagreement_summary(
     """Count L1/L2 priority disagreements per split and route them to AnalystQueue."""
     if not (len(records) == len(l1_labels) == len(l1_probs) == len(l2_raw_preds)):
         raise ValueError("Disagreement input sequences must share the same length")
+    temp = _require_l1_temperature(temperature)
 
     split_totals: dict[str, int] = {name: 0 for name in _SPLIT_ORDER}
     split_disagreements: dict[str, int] = {name: 0 for name in _SPLIT_ORDER}
@@ -364,7 +475,7 @@ def compute_l1_l2_disagreement_summary(
                 l1_label,
                 l2_prio,
                 l1_probability=float(l1_prob),
-                temperature=temperature,
+                temperature=temp,
             )
             disagreed = bool(dis["disagreed"])
             disagreement_set = list(dis["disagreement_set"])
@@ -374,7 +485,7 @@ def compute_l1_l2_disagreement_summary(
             disagreed = True
             disagreement_set = sorted({l1_label, l2_prio})
             calibrated_prob = temperature_scale_probability(
-                float(l1_prob), temperature=temperature
+                float(l1_prob), temperature=temp
             )
 
         if disagreed:
@@ -761,6 +872,7 @@ def run_hard_soc_eval(
         quantization=quantization,
         enable_thinking=enable_thinking,
     )
+    temp = _require_l1_temperature(temperature)
 
     l1_resolved: Path | None = None
     l2_adapter_resolved: Path | None = None
@@ -832,14 +944,14 @@ def run_hard_soc_eval(
         all_records,
         l1_labels,
         l1_probs,
-        temperature=temperature,
+        temperature=temp,
     )
     dis_vs_qlora = compute_l1_l2_disagreement_summary(
         all_records,
         l1_labels,
         l1_probs,
         [*l2_qlora_clean, *l2_qlora_cresc],
-        temperature=temperature,
+        temperature=temp,
         analyst_queue=aq,
     )
     dis_vs_base = compute_l1_l2_disagreement_summary(
@@ -847,7 +959,7 @@ def run_hard_soc_eval(
         l1_labels,
         l1_probs,
         [*l2_base_clean, *l2_base_cresc],
-        temperature=temperature,
+        temperature=temp,
         analyst_queue=None,
     )
 
@@ -875,7 +987,7 @@ def run_hard_soc_eval(
             "crescendo_turns": crescendo_turns,
             "l1_batch_size": l1_batch_size,
             "l2_batch_size": l2_batch_size,
-            "temperature": float(temperature),
+            "temperature": temp,
             "evaluated_at_utc": _utc_now_iso(),
         },
         "artifact_verification": artifact_verification,

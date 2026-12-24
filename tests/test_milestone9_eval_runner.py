@@ -15,7 +15,10 @@ import pytest
 from colab.eval_hard_soc_l4 import (
     DEFAULT_L1_SUBPATH,
     DEFAULT_L2_ADAPTER_SUBPATH,
+    MIN_L1_TEMPERATURE,
+    calibrate_l1_temperature,
     compute_calibration_metrics,
+    compute_l1_metrics,
     resolve_l4_checkpoints,
     run_hard_soc_eval,
     validate_l4_eval_config,
@@ -390,4 +393,34 @@ def test_adapt_distill_to_l2_filters_maps_and_checks_zero_leakage(
             val_path=None,
             locked_test_path=None,
             seed=42,
+        )
+
+
+def test_l1_temperature_calibration_clamps_minimum_to_one() -> None:
+    # Saturated val logits must never sharpen below T = 1.0.
+    sat_y = [1, 0, 1, 0, 1, 0]
+    sat_probs = [0.999999, 1e-6, 0.999999, 1e-6, 0.999999, 1e-6]
+    sat_res = calibrate_l1_temperature(sat_y, sat_probs)
+    assert sat_res["best_temperature"] == MIN_L1_TEMPERATURE == 1.0
+    assert sat_res["min_temperature"] == 1.0
+
+    # Overconfident miscalibrated val logits soften to T > 1.0 and lower NLL.
+    mis_y = [1, 0, 1, 0, 1, 0]
+    mis_probs = [0.95, 0.05, 0.95, 0.90, 0.95, 0.05]
+    mis_res = calibrate_l1_temperature(mis_y, mis_probs)
+    assert mis_res["best_temperature"] > 1.0
+    assert mis_res["val_cal_nll"] < mis_res["val_raw_nll"]
+
+    with pytest.raises(ValueError, match=">= 1.0"):
+        calibrate_l1_temperature([1, 0], [0.9, 0.1], min_temperature=0.5)
+
+    with pytest.raises(ValueError, match=">= 1.0"):
+        run_hard_soc_eval(mode="dry-run", temperature=0.5)
+
+    with pytest.raises(ValueError, match=">= 1.0"):
+        compute_l1_metrics(
+            [{"label": "high_priority_alert", "subset": "same_format_clean"}],
+            ["high_priority_alert"],
+            [0.9],
+            temperature=0.5,
         )
