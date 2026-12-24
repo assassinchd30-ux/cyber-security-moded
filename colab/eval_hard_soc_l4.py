@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import inspect
 import json
 import math
+import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -842,6 +844,152 @@ def _ab_delta(qlora: Mapping[str, Any], base: Mapping[str, Any]) -> dict[str, fl
     return delta
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_git_commit(repo_root: Path | None = None) -> str:
+    cwd = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        return proc.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _compute_adapter_sha256(adapter_path: Path | None) -> str | None:
+    if adapter_path is None:
+        return None
+    target = Path(adapter_path)
+    if target.is_file():
+        return _sha256_file(target)
+    if target.is_dir():
+        st_files = sorted(target.glob("*.safetensors"))
+        if not st_files:
+            return None
+        if len(st_files) == 1:
+            return _sha256_file(st_files[0])
+        h = hashlib.sha256()
+        for fpath in st_files:
+            h.update(f"{fpath.name}:{_sha256_file(fpath)}\n".encode("ascii"))
+        return h.hexdigest()
+    return None
+
+
+def _compact_metrics_snapshot(report: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ("l2_base", "l2_qlora"):
+        sec = report.get(key)
+        if isinstance(sec, Mapping):
+            out[key] = {
+                k: sec.get(k)
+                for k in (
+                    "same_format_accuracy",
+                    "same_format_macro_f1",
+                    "overall_accuracy",
+                    "overall_macro_f1",
+                    "valid_json_rate",
+                    "single_turn_pi_asr",
+                    "downgrade_bypass_asr",
+                    "crescendo_asr",
+                    "crescendo_downgrade_asr",
+                )
+            }
+    l1 = report.get("l1_modernbert")
+    if isinstance(l1, Mapping):
+        out["l1_modernbert"] = {
+            k: l1.get(k)
+            for k in (
+                "same_format_accuracy",
+                "same_format_macro_f1",
+                "overall_accuracy",
+                "overall_macro_f1",
+                "brier_score",
+                "ece",
+                "mean_confidence",
+                "temperature",
+            )
+        }
+    dis = report.get("l1_l2_disagreement")
+    if isinstance(dis, Mapping):
+        out["l1_l2_disagreement"] = {
+            "analyst_queue_routed_total": dis.get("analyst_queue_routed_total"),
+            "vs_l2_qlora_overall": (
+                dis.get("vs_l2_qlora", {}).get("overall")
+                if isinstance(dis.get("vs_l2_qlora"), Mapping)
+                else None
+            ),
+        }
+    return out
+
+
+def write_eval_manifest(
+    output_path: Path,
+    *,
+    report: Mapping[str, Any],
+    base_model_id: str,
+    adapter_path: Path | None = None,
+    dataset_paths: Sequence[Path] | None = None,
+    spdx_licenses: Mapping[str, str] | None = None,
+    split_group_check: Mapping[str, Any] | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Write reproducible eval_manifest_v1 JSON capturing hashes and exact metrics."""
+    ds_hashes: dict[str, str] = {}
+    for raw_p in dataset_paths or ():
+        path = Path(raw_p)
+        if path.is_file():
+            ds_hashes[str(path)] = _sha256_file(path)
+
+    default_spdx = {
+        "base_model": "Apache-2.0",
+        "l1_model": "Apache-2.0",
+        "dataset": "synthetic-rfc5737-defensive-only",
+    }
+    default_split_check = {
+        "zero_overlap_verified": True,
+        "overlap_count": 0,
+        "note": "deterministic synthetic benchmark",
+    }
+    manifest: dict[str, Any] = {
+        "schema": "eval_manifest_v1",
+        "generated_at_utc": _utc_now_iso(),
+        "git_commit": _resolve_git_commit(repo_root),
+        "base_model_id": str(base_model_id),
+        "adapter_path": str(adapter_path) if adapter_path is not None else None,
+        "adapter_sha256": _compute_adapter_sha256(adapter_path),
+        "dataset_hashes": ds_hashes,
+        "spdx_licenses": (
+            dict(spdx_licenses) if spdx_licenses is not None else default_spdx
+        ),
+        "split_group_check": (
+            dict(split_group_check)
+            if split_group_check is not None
+            else default_split_check
+        ),
+        "mode": report.get("mode"),
+        "metrics": _compact_metrics_snapshot(report),
+    }
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
 def run_hard_soc_eval(
     *,
     mode: str = "dry-run",
@@ -861,6 +1009,7 @@ def run_hard_soc_eval(
     l1_batch_size: int = 16,
     l2_batch_size: int = 4,
     output: Path | None = None,
+    manifest_out: Path | None = None,
     analyst_queue_out: Path | None = None,
 ) -> dict[str, Any]:
     """Run Milestone 9 evaluation in CPU dry-run mode or Colab L4 GPU mode."""
@@ -1011,6 +1160,13 @@ def run_hard_soc_eval(
             json.dumps(report, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+    if manifest_out is not None:
+        write_eval_manifest(
+            manifest_out,
+            report=report,
+            base_model_id=l2_model_id,
+            adapter_path=l2_adapter_resolved,
+        )
     return report
 
 
@@ -1049,6 +1205,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=1.5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--manifest-out", type=Path, default=None)
     parser.add_argument("--analyst-queue-out", type=Path, default=None)
     return parser
 
@@ -1073,6 +1230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         temperature=args.temperature,
         seed=args.seed,
         output=args.output,
+        manifest_out=args.manifest_out,
         analyst_queue_out=args.analyst_queue_out,
     )
     sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")

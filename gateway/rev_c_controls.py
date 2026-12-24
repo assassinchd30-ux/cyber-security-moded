@@ -438,15 +438,119 @@ class AnalystQueue:
 class QuarantineQueue:
     """Durable queue for sanitized telemetry & failed runs awaiting offline review."""
 
-    def __init__(self, storage_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        storage_path: Path | None = None,
+        *,
+        max_items: int | None = None,
+        max_bytes: int | None = None,
+        retention_seconds: int | None = None,
+    ) -> None:
         self.storage_path = storage_path
+        for name, val in (
+            ("max_items", max_items),
+            ("max_bytes", max_bytes),
+            ("retention_seconds", retention_seconds),
+        ):
+            if val is not None and (
+                isinstance(val, bool) or not isinstance(val, int) or val < 1
+            ):
+                raise ValueError(
+                    f"{name} must be a strict int >= 1 (bool rejected), got {val!r}"
+                )
+        self.max_items = max_items
+        self.max_bytes = max_bytes
+        self.retention_seconds = retention_seconds
         self._items: list[dict[str, Any]] = _load_jsonl_queue(storage_path)
+        self._seq = len(self._items)
 
     def __len__(self) -> int:
         return len(self._items)
 
     def _next_id(self) -> str:
-        return f"qq-{len(self._items) + 1:06d}"
+        self._seq += 1
+        return f"qq-{self._seq:06d}"
+
+    @staticmethod
+    def _entry_size_bytes(entry: Mapping[str, Any]) -> int:
+        return len((json.dumps(dict(entry), sort_keys=True) + "\n").encode("utf-8"))
+
+    @staticmethod
+    def _entry_ts(entry: Mapping[str, Any]) -> float:
+        raw = str(entry.get("enqueued_at", "")).strip()
+        if not raw:
+            return 0.0
+        candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(candidate)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+
+    @staticmethod
+    def _ts_to_iso(now_ts: float | None) -> tuple[float, str]:
+        if now_ts is None:
+            dt = datetime.now(UTC)
+        else:
+            dt = datetime.fromtimestamp(float(now_ts), tz=UTC)
+        return dt.timestamp(), dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    def _rewrite_storage(self) -> None:
+        if self.storage_path is None:
+            return
+        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "".join(
+            json.dumps(item, sort_keys=True) + "\n" for item in self._items
+        )
+        self.storage_path.write_text(payload, encoding="utf-8")
+
+    def prune(self, *, now_ts: float | None = None) -> dict[str, int]:
+        """Enforce retention_seconds, max_items, and max_bytes caps (oldest first)."""
+        ref_ts, _ = self._ts_to_iso(now_ts)
+        expired_count = 0
+        evicted_items = 0
+        evicted_bytes = 0
+
+        if self.retention_seconds is not None:
+            cutoff = ref_ts - float(self.retention_seconds)
+            kept: list[dict[str, Any]] = []
+            for item in self._items:
+                if self._entry_ts(item) < cutoff:
+                    expired_count += 1
+                else:
+                    kept.append(item)
+            self._items = kept
+
+        if self.max_items is not None and len(self._items) > self.max_items:
+            drop_n = len(self._items) - self.max_items
+            self._items = self._items[drop_n:]
+            evicted_items += drop_n
+
+        if self.max_bytes is not None:
+            total = sum(self._entry_size_bytes(it) for it in self._items)
+            while self._items and total > self.max_bytes:
+                dropped = self._items.pop(0)
+                total -= self._entry_size_bytes(dropped)
+                evicted_bytes += 1
+
+        if expired_count or evicted_items or evicted_bytes:
+            self._rewrite_storage()
+        return {
+            "expired_count": expired_count,
+            "evicted_items": evicted_items,
+            "evicted_bytes": evicted_bytes,
+            "remaining": len(self._items),
+        }
+
+    def stats(self) -> dict[str, Any]:
+        """Return current queue item count, byte usage, and configured caps."""
+        total_bytes = sum(self._entry_size_bytes(it) for it in self._items)
+        return {
+            "item_count": len(self._items),
+            "total_bytes": total_bytes,
+            "max_items": self.max_items,
+            "max_bytes": self.max_bytes,
+            "retention_seconds": self.retention_seconds,
+        }
 
     def validate_record(self, record: Mapping[str, Any]) -> dict[str, Any]:
         """Reject raw, unredacted, PII-bearing, or secret-bearing records."""
@@ -487,25 +591,41 @@ class QuarantineQueue:
         *,
         category: str = "sanitized_telemetry",
         reason: str = "offline_human_review",
+        now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Validate sanitization and persist the record for offline human review."""
+        """Validate sanitization, enforce size/retention caps, and persist entry."""
         if category not in QUARANTINE_CATEGORIES:
             allowed = ", ".join(sorted(QUARANTINE_CATEGORIES))
             raise ValueError(
                 f"category must be one of ({allowed}), got {category!r}"
             )
         clean_record = self.validate_record(record)
+        ref_ts, iso_ts = self._ts_to_iso(now_ts)
         entry = {
             "queue": "quarantine_queue",
             "item_id": self._next_id(),
-            "enqueued_at": _utc_now_iso(),
+            "enqueued_at": iso_ts,
             "category": category,
             "reason": reason.strip() or "offline_human_review",
             "status": "pending_offline_review",
             "payload": clean_record,
         }
-        _append_jsonl(self.storage_path, entry)
+        entry_bytes = self._entry_size_bytes(entry)
+        if self.max_bytes is not None and entry_bytes > self.max_bytes:
+            raise QuarantineRejectedError(
+                f"Quarantine rejected: entry size {entry_bytes} bytes exceeds "
+                f"max_bytes={self.max_bytes}"
+            )
         self._items.append(entry)
+        if (
+            self.max_items is not None
+            or self.max_bytes is not None
+            or self.retention_seconds is not None
+        ):
+            self.prune(now_ts=ref_ts)
+            self._rewrite_storage()
+        else:
+            _append_jsonl(self.storage_path, entry)
         return copy.deepcopy(entry)
 
     def list_items(self, *, category: str | None = None) -> list[dict[str, Any]]:

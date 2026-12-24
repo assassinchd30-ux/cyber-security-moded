@@ -1115,6 +1115,7 @@ def _sha256_file(path: Path) -> str:
 def _copy_redteam_workspace(repo_root: Path, dst_dir: Path) -> None:
     rel_files = (
         "gateway/__init__.py",
+        "gateway/policy_check.py",
         "gateway/rev_c_controls.py",
         "gateway/durable_gateway.py",
         "evals/__init__.py",
