@@ -25,6 +25,9 @@ _SYSMON_HINT_KEYS = frozenset(
         "DestinationIp",
         "TargetFilename",
         "QueryName",
+        "SourceImage",
+        "TargetObject",
+        "ImageLoaded",
     }
 )
 _SURICATA_EVENT_TYPES = frozenset(
@@ -99,6 +102,25 @@ def _strict_int(value: Any, field: str) -> int:
             raise ValueError(f"Blank integer string for {field!r}")
         try:
             return int(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer for {field!r}: {value!r}") from exc
+    raise TypeError(f"Expected int for {field!r}, got {type(value).__name__}")
+
+
+def _optional_int(value: Any, field: str) -> int | None:
+    """Parse an optional int, returning None for None, blank, or '-' placeholders."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"Expected int for {field!r} (bool rejected)")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or raw == "-":
+            return None
+        try:
+            return int(raw, 0) if raw.lower().startswith("0x") else int(raw)
         except ValueError as exc:
             raise ValueError(f"Invalid integer for {field!r}: {value!r}") from exc
     raise TypeError(f"Expected int for {field!r}, got {type(value).__name__}")
@@ -287,7 +309,13 @@ def normalize_sysmon(record: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize a Sysmon JSON record into minimal OCSF v1.1.0."""
     event_id_raw = record.get("EventID", record.get("event_id"))
     event_id = int(event_id_raw) if event_id_raw is not None else 0
-    ts_value = record.get("UtcTime") or record.get("timestamp") or record.get("time")
+    ts_value = (
+        record.get("UtcTime")
+        or record.get("timestamp")
+        or record.get("time")
+        or record.get("TimeCreated")
+        or record.get("@timestamp")
+    )
     time_iso, time_ms = parse_timestamp(ts_value)
 
     if event_id == 1:
@@ -304,13 +332,41 @@ def normalize_sysmon(record: Mapping[str, Any]) -> dict[str, Any]:
             4,
             1,
         )
-    elif event_id == 11:
+    elif event_id == 7:
+        class_uid, class_name, category_uid, activity_id = (
+            1005,
+            "Module Activity",
+            1,
+            1,
+        )
+    elif event_id == 8:
+        class_uid, class_name, category_uid, activity_id = (
+            1007,
+            "Process Activity",
+            1,
+            4,
+        )
+    elif event_id == 10:
+        class_uid, class_name, category_uid, activity_id = (
+            1007,
+            "Process Activity",
+            1,
+            5,
+        )
+    elif event_id in {11, 15}:
         class_uid, class_name, category_uid, activity_id = (
             1001,
             "File System Activity",
             1,
             1,
         )
+    elif event_id in {12, 13, 14}:
+        class_uid = 201001
+        class_name = (
+            "Registry Value Activity" if event_id == 13 else "Registry Key Activity"
+        )
+        category_uid = 1
+        activity_id = {12: 1, 13: 2, 14: 3}[event_id]
     elif event_id == 22:
         class_uid, class_name, category_uid, activity_id = (
             4003,
@@ -318,8 +374,58 @@ def normalize_sysmon(record: Mapping[str, Any]) -> dict[str, Any]:
             4,
             1,
         )
+    elif event_id == 23:
+        class_uid, class_name, category_uid, activity_id = (
+            1001,
+            "File System Activity",
+            1,
+            4,
+        )
     else:
         raise ValueError(f"Unsupported Sysmon EventID: {event_id_raw!r}")
+
+    metadata: dict[str, Any] = {"product": "Sysmon", "event_code": str(event_id)}
+    if event_id == 7:
+        for meta_key, rec_key in (
+            ("signed", "Signed"),
+            ("signature_status", "SignatureStatus"),
+            ("signature", "Signature"),
+        ):
+            val = record.get(rec_key)
+            if val is not None and str(val).strip():
+                metadata[meta_key] = str(val)
+    elif event_id == 8:
+        for meta_key, rec_key in (
+            ("target_image", "TargetImage"),
+            ("start_function", "StartFunction"),
+            ("start_module", "StartModule"),
+        ):
+            val = record.get(rec_key)
+            if val is not None and str(val).strip():
+                metadata[meta_key] = str(val)
+        tgt_pid = _optional_int(record.get("TargetProcessId"), "TargetProcessId")
+        if tgt_pid is not None:
+            metadata["target_pid"] = tgt_pid
+    elif event_id == 10:
+        for meta_key, rec_key in (
+            ("target_image", "TargetImage"),
+            ("granted_access", "GrantedAccess"),
+            ("call_trace", "CallTrace"),
+        ):
+            val = record.get(rec_key)
+            if val is not None and str(val).strip():
+                metadata[meta_key] = str(val)
+        tgt_pid = _optional_int(record.get("TargetProcessId"), "TargetProcessId")
+        if tgt_pid is not None:
+            metadata["target_pid"] = tgt_pid
+    elif event_id in {12, 13, 14}:
+        for meta_key, rec_key in (
+            ("details", "Details"),
+            ("event_type", "EventType"),
+        ):
+            val = record.get(rec_key)
+            if val is not None and str(val).strip():
+                metadata[meta_key] = str(val)
 
     event = _base_event(
         class_uid=class_uid,
@@ -330,52 +436,65 @@ def normalize_sysmon(record: Mapping[str, Any]) -> dict[str, Any]:
         time_iso=time_iso,
         time_ms=time_ms,
         raw_source="sysmon",
-        metadata={"product": "Sysmon", "event_code": str(event_id)},
+        metadata=metadata,
     )
 
-    hostname = record.get("Computer")
+    hostname = record.get("Computer") or record.get("Hostname")
     if hostname:
         event["device"] = {"hostname": str(hostname)}
 
-    user = record.get("User")
+    user = record.get("User") or record.get("SourceUser")
+    target_user = record.get("TargetUser")
     if user:
         event["actor"] = {"user": {"name": str(user)}}
+    elif target_user:
+        event["actor"] = {"user": {"name": str(target_user)}}
 
     image = record.get("Image")
+    source_image = record.get("SourceImage")
+    target_image = record.get("TargetImage")
+    proc_image = source_image if event_id in {8, 10} and source_image else image
+    proc_pid_raw = (
+        record.get("SourceProcessId")
+        if event_id in {8, 10} and record.get("SourceProcessId") is not None
+        else record.get("ProcessId")
+    )
+    proc_pid = _optional_int(proc_pid_raw, "ProcessId")
+    parent_pid = _optional_int(record.get("ParentProcessId"), "ParentProcessId")
     sha256 = _extract_sha256(record.get("Hashes"))
-    if image or record.get("ProcessId") is not None or record.get("CommandLine"):
+    if proc_image or proc_pid is not None or record.get("CommandLine") is not None:
         process: dict[str, Any] = {}
-        if image:
-            process["name"] = str(image)
-        if record.get("ProcessId") is not None:
-            process["pid"] = int(record["ProcessId"])
+        if proc_image:
+            process["name"] = str(proc_image)
+        if proc_pid is not None:
+            process["pid"] = proc_pid
         if record.get("CommandLine") is not None:
             process["cmd_line"] = str(record["CommandLine"])
         if record.get("ParentImage"):
             process["parent_process"] = {"name": str(record["ParentImage"])}
-            if record.get("ParentProcessId") is not None:
-                process["parent_process"]["pid"] = int(record["ParentProcessId"])
+            if parent_pid is not None:
+                process["parent_process"]["pid"] = parent_pid
         if sha256:
             process["file"] = {"hashes": [{"algorithm": "SHA-256", "value": sha256}]}
         event["process"] = process
 
     src_ip = record.get("SourceIp")
-    src_port = record.get("SourcePort")
+    src_port = _optional_int(record.get("SourcePort"), "SourcePort")
     if src_ip or src_port is not None:
         event["src_endpoint"] = {
             **({"ip": str(src_ip)} if src_ip else {}),
-            **({"port": int(src_port)} if src_port is not None else {}),
+            **({"port": src_port} if src_port is not None else {}),
         }
 
     dst_ip = record.get("DestinationIp")
-    dst_port = record.get("DestinationPort")
+    dst_port = _optional_int(record.get("DestinationPort"), "DestinationPort")
     query_name = record.get("QueryName")
     if dst_ip or dst_port is not None or query_name:
         dst: dict[str, Any] = {}
         if dst_ip:
             dst["ip"] = str(dst_ip)
         if dst_port is not None:
-            dst["port"] = int(dst_port)
+            dst["port"] = dst_port
         if query_name:
             dst["domain"] = str(query_name)
         event["dst_endpoint"] = dst
@@ -385,20 +504,33 @@ def normalize_sysmon(record: Mapping[str, Any]) -> dict[str, Any]:
         event["network"] = {"protocol": str(proto).lower()}
 
     target_file = record.get("TargetFilename")
-    if target_file:
-        event["file"] = {"path": str(target_file)}
+    image_loaded = record.get("ImageLoaded")
+    target_object = record.get("TargetObject")
+    file_path = (
+        image_loaded
+        if event_id == 7 and image_loaded
+        else target_object
+        if event_id in {12, 13, 14} and target_object
+        else target_file
+    )
+    if file_path:
+        event["file"] = {"path": str(file_path)}
 
     event["entities"] = _dedupe_entities(
         [
             ("host", hostname),
             ("user", user),
+            ("user", target_user),
+            ("process", proc_image),
             ("process", image),
+            ("process", source_image),
+            ("process", target_image),
             ("process", record.get("ParentImage")),
             ("hash", sha256),
             ("ip", src_ip),
             ("ip", dst_ip),
             ("domain", query_name),
-            ("file", target_file),
+            ("file", file_path),
         ]
     )
     return event
