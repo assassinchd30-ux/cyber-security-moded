@@ -20,14 +20,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
@@ -35,6 +36,20 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from gateway.policy_check import (
+    CONTAINMENT_ACTIONS,
+    DECEPTION_ACTION,
+    DEFAULT_SIG_ALG,
+    POLICY_VERSION,
+    PRIORITY_TIERS,
+    PROTECTED_ASSET_CLASSES,
+    CompositeRiskScore,
+    _require_unit_float,
+    coerce_risk_score,
+    evaluate_gateway_policy_pure,
+    evaluate_tiered_budget,
+    extract_protected_classes,
+)
 from gateway.rev_c_controls import AnalystQueue, ControlPlaneError, QuarantineQueue
 
 STRICT_ASCII_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
@@ -44,25 +59,8 @@ _EVIDENCE_ID_KEYS: tuple[str, ...] = ("target", "target_id", "entity_id", "tenan
 _SECONDS_PER_HOUR = 3600
 _MAX_JSON_DEPTH = 64
 
-DEFAULT_SIG_ALG = "ed25519"
-DECEPTION_ACTION = "DECEPTION_REDIRECT"
-PROTECTED_ASSET_CLASSES: frozenset[str] = frozenset(
-    {"ot_ics", "safety_critical", "domain_controller"}
-)
-CONTAINMENT_ACTIONS: frozenset[str] = frozenset(
-    {
-        "isolate-host",
-        "quarantine-endpoint",
-        "block-domain",
-        "block-ip",
-        "shutdown-host",
-        "disable-account",
-        "contain-host",
-        "DECEPTION_REDIRECT",
-        "deception-redirect",
-    }
-)
-_POLICY_DECISIONS: frozenset[str] = frozenset({"ALLOW", "HUMAN_QUEUE", "DENIED"})
+AUDIT_RECEIPT_SCHEMA_VERSION = "1.1.0"
+GENESIS_RECEIPT_HASH = "0" * 64
 
 
 class GatewayValidationError(ControlPlaneError):
@@ -109,128 +107,48 @@ class RiskEscalationRequiredError(ControlPlaneError):
     """Raised when CompositeRiskScore escalates an action to HUMAN_QUEUE."""
 
 
-def _require_unit_float(value: Any, name: str) -> float:
-    """Require a finite float (rejecting bool/None/NaN/Inf) within [0.0, 1.0]."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(
-            f"Expected finite number for {name!r} (bool rejected), "
-            f"got {type(value).__name__}"
-        )
-    num = float(value)
-    if not math.isfinite(num) or not 0.0 <= num <= 1.0:
-        raise ValueError(f"{name!r} must be finite in [0.0, 1.0], got {value!r}")
-    return num
+_coerce_risk_score = coerce_risk_score
+_POLICY_ERROR_MAP: dict[str, type[ControlPlaneError]] = {
+    "protected_asset_safe_stop": ProtectedAssetSafeStopError,
+    "risk_escalation_required": RiskEscalationRequiredError,
+}
 
-
-def extract_protected_classes(
-    asset_metadata: Mapping[str, Any] | None,
-) -> list[str]:
-    """Extract canonical protected asset classes (inventory.py compatible)."""
-    if asset_metadata is None:
-        return []
-    if not isinstance(asset_metadata, Mapping):
-        raise TypeError(
-            f"Expected mapping asset_metadata, got {type(asset_metadata).__name__}"
-        )
-    candidates: set[str] = set()
-    for single_key in ("asset_class", "criticality_class", "class"):
-        raw = asset_metadata.get(single_key)
-        if isinstance(raw, str) and raw.strip():
-            candidates.add(raw.strip().lower())
-    for list_key in ("tags", "asset_classes", "protected_classes"):
-        raw_seq = asset_metadata.get(list_key)
-        if isinstance(raw_seq, Sequence) and not isinstance(raw_seq, (str, bytes)):
-            for item in raw_seq:
-                if isinstance(item, str) and item.strip():
-                    candidates.add(item.strip().lower())
-    return sorted(candidates & PROTECTED_ASSET_CLASSES)
-
-
-@dataclass(frozen=True)
-class CompositeRiskScore:
-    """Escalation-only bounded risk score (can NEVER override DENY/HUMAN_QUEUE)."""
-
-    model_confidence: float
-    entropy_anomaly: float = 0.0
-    asset_criticality: float = 0.0
-    prompt_injection_risk: float = 0.0
-
-    def __post_init__(self) -> None:
-        _require_unit_float(self.model_confidence, "model_confidence")
-        _require_unit_float(self.entropy_anomaly, "entropy_anomaly")
-        _require_unit_float(self.asset_criticality, "asset_criticality")
-        _require_unit_float(self.prompt_injection_risk, "prompt_injection_risk")
-
-    @property
-    def score(self) -> float:
-        """Compute weighted composite risk score strictly in [0.0, 1.0]."""
-        weighted = (
-            0.35 * float(self.model_confidence)
-            + 0.25 * float(self.asset_criticality)
-            + 0.20 * float(self.entropy_anomaly)
-            + 0.20 * float(self.prompt_injection_risk)
-        )
-        return round(min(1.0, max(0.0, weighted)), 6)
-
-    def evaluate_escalation(
-        self,
-        *,
-        base_decision: str,
-        escalation_threshold: float = 0.70,
-    ) -> dict[str, Any]:
-        """Escalate ALLOW -> HUMAN_QUEUE if >= threshold; never downgrade denials."""
-        if base_decision not in _POLICY_DECISIONS:
-            raise ValueError(
-                f"base_decision must be one of {sorted(_POLICY_DECISIONS)}, "
-                f"got {base_decision!r}"
-            )
-        threshold = _require_unit_float(escalation_threshold, "escalation_threshold")
-        current_score = self.score
-        if base_decision in {"DENIED", "HUMAN_QUEUE"}:
-            return {
-                "decision": base_decision,
-                "base_decision": base_decision,
-                "score": current_score,
-                "escalation_threshold": threshold,
-                "escalated": False,
-                "can_override_deny": False,
-                "reason": "hard_invariant_preserved",
-            }
-        if current_score >= threshold:
-            return {
-                "decision": "HUMAN_QUEUE",
-                "base_decision": base_decision,
-                "score": current_score,
-                "escalation_threshold": threshold,
-                "escalated": True,
-                "can_override_deny": False,
-                "reason": "composite_risk_escalation",
-            }
-        return {
-            "decision": "ALLOW",
-            "base_decision": base_decision,
-            "score": current_score,
-            "escalation_threshold": threshold,
-            "escalated": False,
-            "can_override_deny": False,
-            "reason": "below_escalation_threshold",
-        }
-
-
-def _coerce_risk_score(
-    risk_score: CompositeRiskScore | float | None,
-) -> CompositeRiskScore | None:
-    if risk_score is None:
-        return None
-    if isinstance(risk_score, CompositeRiskScore):
-        return risk_score
-    scalar = _require_unit_float(risk_score, "risk_score")
-    return CompositeRiskScore(
-        model_confidence=scalar,
-        entropy_anomaly=scalar,
-        asset_criticality=scalar,
-        prompt_injection_risk=scalar,
-    )
+__all__ = [
+    "AUDIT_RECEIPT_SCHEMA_VERSION",
+    "CONTAINMENT_ACTIONS",
+    "DECEPTION_ACTION",
+    "DEFAULT_SIG_ALG",
+    "GENESIS_RECEIPT_HASH",
+    "POLICY_VERSION",
+    "PROTECTED_ASSET_CLASSES",
+    "BlastRadiusExceededError",
+    "CompositeRiskScore",
+    "DuplicateApproverError",
+    "DurableGateway",
+    "EvidenceReplayError",
+    "EvidenceSignatureError",
+    "GatewayValidationError",
+    "InsufficientApprovalsError",
+    "KeyRevokedError",
+    "KillSwitchEngagedError",
+    "LeaseExpiredError",
+    "ProtectedAssetSafeStopError",
+    "RiskEscalationRequiredError",
+    "approval_message",
+    "asset_tag_edit_message",
+    "bound_rollback_message",
+    "canonical_evidence_sha256",
+    "canonicalize_for_dedup",
+    "evaluate_gateway_policy",
+    "extract_protected_classes",
+    "generate_ed25519_keypair",
+    "require_strict_int",
+    "rollback_message",
+    "sign_bytes",
+    "validate_ascii_identifier",
+    "verify_audit_receipt_chain",
+    "verify_ed25519_signature",
+]
 
 
 def evaluate_gateway_policy(
@@ -245,76 +163,26 @@ def evaluate_gateway_policy(
     deception_allowlist: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate OT/ICS Safe-Stop, deception allowlist, and escalation-only risk."""
-    protected_classes = extract_protected_classes(asset_metadata)
-    base_decision = "ALLOW"
-    reason = "policy_allow"
-    error_cls: type[ControlPlaneError] | None = None
-
-    if protected_classes and action in CONTAINMENT_ACTIONS:
-        classes_str = ", ".join(protected_classes)
-        if action == DECEPTION_ACTION:
-            base_decision = "DENIED"
-            reason = (
-                f"ot_ics_safe_stop: {DECEPTION_ACTION} denied on protected "
-                f"asset class ({classes_str})"
-            )
-            error_cls = ProtectedAssetSafeStopError
-        elif mode == "auto":
-            base_decision = "DENIED"
-            reason = (
-                f"ot_ics_safe_stop: automated containment ({action}) denied on "
-                f"protected asset class ({classes_str}); route to HUMAN_QUEUE"
-            )
-            error_cls = ProtectedAssetSafeStopError
-        elif required_approvals < 2:
-            base_decision = "HUMAN_QUEUE"
-            reason = (
-                f"ot_ics_safe_stop: protected asset class ({classes_str}) "
-                "requires human quorum >= 2"
-            )
-            error_cls = ProtectedAssetSafeStopError
-
-    if action == DECEPTION_ACTION and base_decision == "ALLOW":
-        if mode != "approved" or required_approvals < 2:
-            base_decision = "DENIED"
-            reason = (
-                f"{DECEPTION_ACTION} requires approved mode with quorum >= 2 "
-                f"(got mode={mode!r}, required_approvals={required_approvals})"
-            )
-            error_cls = ProtectedAssetSafeStopError
-        elif deception_allowlist is not None and target_id not in deception_allowlist:
-            base_decision = "DENIED"
-            reason = f"deception_target_not_allowlisted: {target_id!r}"
-            error_cls = ProtectedAssetSafeStopError
-
-    risk_obj = _coerce_risk_score(risk_score)
-    risk_result: dict[str, Any] | None = None
-    final_decision = base_decision
-    if risk_obj is not None:
-        risk_result = risk_obj.evaluate_escalation(
-            base_decision=base_decision,
-            escalation_threshold=escalation_threshold,
-        )
-        final_decision = str(risk_result["decision"])
-        if risk_result["escalated"]:
-            if mode == "auto" or required_approvals < 2:
-                reason = (
-                    f"composite_risk_escalation: score={risk_result['score']} >= "
-                    f"threshold={risk_result['escalation_threshold']} requires "
-                    "HUMAN_QUEUE"
-                )
-                error_cls = RiskEscalationRequiredError
-            else:
-                # Already under approved human quorum >= 2; preserve allow with audit.
-                final_decision = "ALLOW"
-
+    res = evaluate_gateway_policy_pure(
+        action=action,
+        mode=mode,
+        target_id=target_id,
+        required_approvals=required_approvals,
+        asset_metadata=asset_metadata,
+        risk_score=risk_score,
+        escalation_threshold=escalation_threshold,
+        deception_allowlist=deception_allowlist,
+    )
+    err_code = res.get("error_code")
+    error_cls = _POLICY_ERROR_MAP.get(str(err_code)) if err_code is not None else None
     return {
-        "decision": final_decision,
-        "base_decision": base_decision,
-        "protected_classes": protected_classes,
-        "reason": reason,
+        "policy_version": res["policy_version"],
+        "decision": res["decision"],
+        "base_decision": res["base_decision"],
+        "protected_classes": res["protected_classes"],
+        "reason": res["reason"],
         "error_cls": error_cls,
-        "risk_evaluation": risk_result,
+        "risk_evaluation": res["risk_evaluation"],
     }
 
 
@@ -517,6 +385,134 @@ def rollback_message(
     return f"rollback:{order_id}:{order_digest}:{clean_reason}".encode("ascii")
 
 
+def bound_rollback_message(
+    *,
+    order_id: str,
+    order_digest: str,
+    target_id: str,
+    nonce: str,
+    actor_id: str,
+    reason: str = "operator_rollback",
+) -> bytes:
+    """Return canonical Ed25519 bytes binding rollback to target, nonce, actor, reason."""
+    oid = validate_ascii_identifier(order_id, "order_id")
+    tid = validate_ascii_identifier(target_id, "target_id")
+    non = validate_ascii_identifier(nonce, "nonce")
+    act = validate_ascii_identifier(actor_id, "actor_id")
+    clean_reason = reason.strip() or "operator_rollback"
+    if not clean_reason.isascii():
+        raise GatewayValidationError("Rollback reason must contain ASCII only")
+    return (
+        f"rollback_v2:{oid}:{order_digest}:{tid}:{non}:{act}:{clean_reason}"
+    ).encode("ascii")
+
+
+def asset_tag_edit_message(
+    *,
+    tenant_id: str,
+    target_id: str,
+    protected_classes: Sequence[str],
+    criticality: str,
+    nonce: str,
+) -> bytes:
+    """Return canonical Ed25519 bytes binding asset-tag edits to tenant/target/nonce."""
+    ten = validate_ascii_identifier(tenant_id, "tenant_id")
+    tid = validate_ascii_identifier(target_id, "target_id")
+    non = validate_ascii_identifier(nonce, "nonce")
+    crit = criticality.strip().lower()
+    if not crit.isascii() or not crit:
+        raise GatewayValidationError("criticality must be non-empty ASCII")
+    classes_norm = sorted({str(c).strip().lower() for c in protected_classes if str(c).strip()})
+    body = {
+        "criticality": crit,
+        "nonce": non,
+        "protected_classes": classes_norm,
+        "target_id": tid,
+        "tenant_id": ten,
+    }
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return f"asset_tag_edit:{encoded}".encode("ascii")
+
+
+def _compute_receipt_sha256(receipt_body: Mapping[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(dict(receipt_body), sort_keys=True, separators=(",", ":")).encode(
+            "ascii"
+        )
+    ).hexdigest()
+
+
+def verify_audit_receipt_chain(
+    receipts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Verify hash-chained audit_receipt_v1 integrity, schema, and link continuity."""
+    required_fields = (
+        "schema",
+        "schema_version",
+        "prev_receipt_hash",
+        "actor_id",
+        "reason",
+        "policy_version",
+        "sig_alg",
+        "receipt_sha256",
+    )
+    expected_prev = GENESIS_RECEIPT_HASH
+    for idx, rec in enumerate(receipts):
+        if not isinstance(rec, Mapping):
+            return {
+                "valid": False,
+                "checked_count": idx,
+                "error_index": idx,
+                "reason": f"Receipt at index {idx} is not a mapping",
+            }
+        missing = [f for f in required_fields if f not in rec or rec[f] is None]
+        if missing:
+            return {
+                "valid": False,
+                "checked_count": idx,
+                "error_index": idx,
+                "reason": f"Receipt {idx} missing required fields: {missing}",
+            }
+        if rec["schema"] != "audit_receipt_v1":
+            return {
+                "valid": False,
+                "checked_count": idx,
+                "error_index": idx,
+                "reason": f"Receipt {idx} unexpected schema {rec['schema']!r}",
+            }
+        if rec["prev_receipt_hash"] != expected_prev:
+            return {
+                "valid": False,
+                "checked_count": idx,
+                "error_index": idx,
+                "reason": (
+                    f"Chain break at index {idx}: expected prev_receipt_hash="
+                    f"{expected_prev[:12]}..., got {str(rec['prev_receipt_hash'])[:12]}..."
+                ),
+            }
+        body = {
+            k: v
+            for k, v in rec.items()
+            if k not in {"receipt_sha256", "executor_result"}
+        }
+        recomputed = _compute_receipt_sha256(body)
+        if not secrets.compare_digest(recomputed, str(rec["receipt_sha256"])):
+            return {
+                "valid": False,
+                "checked_count": idx,
+                "error_index": idx,
+                "reason": f"Digest mismatch at index {idx}",
+            }
+        expected_prev = recomputed
+    return {
+        "valid": True,
+        "checked_count": len(receipts),
+        "head_hash": expected_prev,
+        "error_index": None,
+        "reason": "ok",
+    }
+
+
 def _compute_order_digest(
     *,
     order_id: str,
@@ -556,8 +552,13 @@ class DurableGateway:
         analyst_queue: AnalystQueue | None = None,
         quarantine_queue: QuarantineQueue | None = None,
         kill_switch_file: Path | None = None,
+        external_state_file: Path | None = None,
         auto_cap_per_hour: int = 5,
         approved_cap_per_hour: int = 3,
+        critical_reserve_cap_per_hour: int = 2,
+        rollback_hysteresis_seconds: int = 30,
+        require_signed_asset_tags: bool = False,
+        lock_timeout_seconds: float = 10.0,
         lease_seconds: int = 60,
         deception_target_allowlist: Sequence[str] | None = None,
         risk_escalation_threshold: float = 0.70,
@@ -568,6 +569,25 @@ class DurableGateway:
         self.approved_cap_per_hour = require_strict_int(
             approved_cap_per_hour, "approved_cap_per_hour", minimum=1
         )
+        self.critical_reserve_cap_per_hour = require_strict_int(
+            critical_reserve_cap_per_hour, "critical_reserve_cap_per_hour", minimum=0
+        )
+        self.rollback_hysteresis_seconds = require_strict_int(
+            rollback_hysteresis_seconds, "rollback_hysteresis_seconds", minimum=0
+        )
+        self.require_signed_asset_tags = bool(require_signed_asset_tags)
+        if isinstance(lock_timeout_seconds, bool) or not isinstance(
+            lock_timeout_seconds, (int, float)
+        ):
+            raise TypeError(
+                "Expected finite positive number for 'lock_timeout_seconds'"
+            )
+        lock_t = float(lock_timeout_seconds)
+        if not math.isfinite(lock_t) or lock_t <= 0.0:
+            raise ValueError(
+                f"lock_timeout_seconds must be > 0.0, got {lock_timeout_seconds!r}"
+            )
+        self.lock_timeout_seconds = lock_t
         self.lease_seconds = require_strict_int(
             lease_seconds, "lease_seconds", minimum=1
         )
@@ -584,6 +604,9 @@ class DurableGateway:
         )
         self.db_path = str(db_path)
         self.kill_switch_file = kill_switch_file
+        self.external_state_file = (
+            Path(external_state_file) if external_state_file is not None else None
+        )
         self.analyst_queue = (
             analyst_queue if analyst_queue is not None else AnalystQueue()
         )
@@ -594,10 +617,11 @@ class DurableGateway:
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
-            self.db_path, timeout=30.0, isolation_level=None
+            self.db_path, timeout=self.lock_timeout_seconds, isolation_level=None
         )
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout=10000")
+        busy_ms = max(1, int(self.lock_timeout_seconds * 1000))
+        self._conn.execute(f"PRAGMA busy_timeout={busy_ms}")
         if self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=FULL")
@@ -622,7 +646,7 @@ class DurableGateway:
     @contextmanager
     def _write_tx(self) -> Iterator[None]:
         """Acquire an atomic SQLite write reservation via BEGIN IMMEDIATE."""
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + self.lock_timeout_seconds
         while True:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
@@ -647,6 +671,102 @@ class DurableGateway:
         if now_ts is None:
             return int(time.time())
         return require_strict_int(now_ts, "now_ts", minimum=0)
+
+    def _load_external_state(self) -> dict[str, Any]:
+        """Load external kill-switch & revocation JSON store (fail-closed on corrupt)."""
+        if self.external_state_file is None or not self.external_state_file.exists():
+            return {
+                "kill_switch": False,
+                "revoked_collectors": {},
+                "revoked_approvers": {},
+            }
+        try:
+            loaded = json.loads(self.external_state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise KillSwitchEngagedError(
+                f"External state store unreadable or corrupt: {exc}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise KillSwitchEngagedError("External state store must be a JSON object")
+        return {
+            "kill_switch": bool(loaded.get("kill_switch", False)),
+            "revoked_collectors": (
+                dict(loaded["revoked_collectors"])
+                if isinstance(loaded.get("revoked_collectors"), dict)
+                else {}
+            ),
+            "revoked_approvers": (
+                dict(loaded["revoked_approvers"])
+                if isinstance(loaded.get("revoked_approvers"), dict)
+                else {}
+            ),
+        }
+
+    def _save_external_state(self, state: Mapping[str, Any]) -> None:
+        if self.external_state_file is None:
+            return
+        self.external_state_file.parent.mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(dict(state), indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.external_state_file.parent),
+            prefix=".ext_state_",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.external_state_file)
+        except BaseException:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    def _append_audit_receipt_tx(
+        self,
+        receipt_body: Mapping[str, Any],
+        *,
+        actor_id: str,
+        reason: str,
+        created_at: int,
+    ) -> dict[str, Any]:
+        prev_row = self._conn.execute(
+            "SELECT receipt_sha256 FROM audit_receipts ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = (
+            str(prev_row["receipt_sha256"])
+            if prev_row is not None
+            else GENESIS_RECEIPT_HASH
+        )
+        full_body: dict[str, Any] = {
+            **dict(receipt_body),
+            "schema": "audit_receipt_v1",
+            "schema_version": AUDIT_RECEIPT_SCHEMA_VERSION,
+            "sig_alg": DEFAULT_SIG_ALG,
+            "prev_receipt_hash": prev_hash,
+            "actor_id": actor_id,
+            "reason": reason,
+            "policy_version": POLICY_VERSION,
+        }
+        digest = _compute_receipt_sha256(full_body)
+        receipt = {**full_body, "receipt_sha256": digest}
+        self._conn.execute(
+            """
+            INSERT INTO audit_receipts
+                (receipt_sha256, prev_receipt_hash, receipt_json, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (digest, prev_hash, json.dumps(receipt, sort_keys=True), created_at),
+        )
+        return receipt
+
+    def get_audit_receipt_chain(self) -> list[dict[str, Any]]:
+        """Return ordered list of persisted hash-chained audit_receipt_v1 records."""
+        rows = self._conn.execute(
+            "SELECT receipt_json FROM audit_receipts ORDER BY seq ASC"
+        ).fetchall()
+        return [json.loads(str(r["receipt_json"])) for r in rows]
 
     def _init_schema(self) -> None:
         with self._write_tx():
@@ -714,7 +834,9 @@ class DurableGateway:
                     containment_status TEXT,
                     containment_expires_at INTEGER,
                     rolled_back_at INTEGER,
-                    rollback_reason TEXT
+                    rollback_reason TEXT,
+                    priority_tier TEXT DEFAULT 'standard',
+                    applied_at INTEGER
                 )
                 """
             )
@@ -728,6 +850,8 @@ class DurableGateway:
                 ("containment_expires_at", "INTEGER"),
                 ("rolled_back_at", "INTEGER"),
                 ("rollback_reason", "TEXT"),
+                ("priority_tier", "TEXT DEFAULT 'standard'"),
+                ("applied_at", "INTEGER"),
             ):
                 if col_name not in order_cols:
                     self._conn.execute(
@@ -745,10 +869,23 @@ class DurableGateway:
                     signature_hex TEXT,
                     reason TEXT NOT NULL,
                     transition_status TEXT NOT NULL,
-                    transitioned_at INTEGER NOT NULL
+                    transitioned_at INTEGER NOT NULL,
+                    nonce TEXT,
+                    actor_id TEXT
                 )
                 """
             )
+            rb_cols = {
+                str(col["name"])
+                for col in self._conn.execute(
+                    "PRAGMA table_info(rollback_ledger)"
+                ).fetchall()
+            }
+            for col_name, col_type in (("nonce", "TEXT"), ("actor_id", "TEXT")):
+                if col_name not in rb_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE rollback_ledger ADD COLUMN {col_name} {col_type}"
+                    )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS order_approvals (
@@ -769,10 +906,22 @@ class DurableGateway:
                     mode TEXT NOT NULL,
                     target_id TEXT NOT NULL,
                     executed_at INTEGER NOT NULL,
-                    lease_nonce TEXT UNIQUE
+                    lease_nonce TEXT UNIQUE,
+                    budget_bucket TEXT DEFAULT 'standard'
                 )
                 """
             )
+            ex_cols = {
+                str(col["name"])
+                for col in self._conn.execute(
+                    "PRAGMA table_info(execution_ledger)"
+                ).fetchall()
+            }
+            if "budget_bucket" not in ex_cols:
+                self._conn.execute(
+                    "ALTER TABLE execution_ledger "
+                    "ADD COLUMN budget_bucket TEXT DEFAULT 'standard'"
+                )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS asset_policies (
@@ -785,6 +934,195 @@ class DurableGateway:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS used_nonces (
+                    scope TEXT NOT NULL,
+                    nonce TEXT NOT NULL,
+                    used_at INTEGER NOT NULL,
+                    PRIMARY KEY (scope, nonce)
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_receipts (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    receipt_sha256 TEXT NOT NULL UNIQUE,
+                    prev_receipt_hash TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS target_transitions (
+                    tenant_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    last_state TEXT NOT NULL,
+                    transitioned_at INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, target_id)
+                )
+                """
+            )
+
+    def _is_approver_revoked_external(self, pub_norm: str) -> bool:
+        ext_state = self._load_external_state()
+        return pub_norm in ext_state.get("revoked_approvers", {})
+
+    def _is_collector_revoked_external(self, collector_id: str) -> bool:
+        ext_state = self._load_external_state()
+        return collector_id in ext_state.get("revoked_collectors", {})
+
+    def _apply_asset_policy_signed(
+        self,
+        *,
+        ten: str,
+        tid: str,
+        protected: list[str],
+        crit: str,
+        ts: int,
+        approver_pubkey_hex: str | None,
+        signature_hex: str | None,
+        nonce: str | None,
+        actor_id: str | None,
+        emit_receipt: bool,
+    ) -> dict[str, Any]:
+        summary = {
+            "stage": "asset_tag_edit",
+            "tenant_id": ten,
+            "target_id": tid,
+            "protected_classes": protected,
+            "criticality": crit,
+        }
+        if not approver_pubkey_hex or not signature_hex or not nonce:
+            reason = (
+                "Unsigned asset-tag edit refused: approver_pubkey_hex, "
+                "signature_hex, and nonce are required"
+            )
+            self._reject_to_analyst_queue(summary, reason)
+            raise EvidenceSignatureError(reason)
+        pub_norm = _validate_hex_bytes(
+            approver_pubkey_hex, 32, "approver public key"
+        ).hex()
+        non = self._validate_identifier_or_reject(nonce, "nonce", summary)
+        actor = self._validate_identifier_or_reject(
+            actor_id or pub_norm[:16], "actor_id", summary
+        )
+        msg = asset_tag_edit_message(
+            tenant_id=ten,
+            target_id=tid,
+            protected_classes=protected,
+            criticality=crit,
+            nonce=non,
+        )
+        deferred: list[tuple[Mapping[str, Any], str]] = []
+        receipt: dict[str, Any] | None = None
+        try:
+            with self._write_tx():
+                approver_row = self._conn.execute(
+                    "SELECT * FROM approver_keys WHERE pubkey_hex = ?",
+                    (pub_norm,),
+                ).fetchone()
+                if approver_row is None:
+                    err_msg = f"Unknown approver public key {pub_norm[:12]}..."
+                    self._emit_or_defer_rejection(summary, err_msg, deferred)
+                    raise EvidenceSignatureError(err_msg)
+                if approver_row["revoked"] == 1 or self._is_approver_revoked_external(
+                    pub_norm
+                ):
+                    err_msg = f"Revoked approver public key {pub_norm[:12]}... rejected"
+                    self._emit_or_defer_rejection(summary, err_msg, deferred)
+                    raise KeyRevokedError(err_msg)
+                try:
+                    verify_ed25519_signature(pub_norm, msg, signature_hex)
+                except (EvidenceSignatureError, TypeError) as exc:
+                    self._emit_or_defer_rejection(summary, str(exc), deferred)
+                    raise
+                used_row = self._conn.execute(
+                    "SELECT nonce FROM used_nonces WHERE scope = ? AND nonce = ?",
+                    ("asset_tag_edit", non),
+                ).fetchone()
+                if used_row is not None:
+                    err_msg = f"Replay blocked: asset_tag_edit nonce {non!r}"
+                    self._emit_or_defer_rejection(summary, err_msg, deferred)
+                    raise EvidenceReplayError(err_msg)
+                self._conn.execute(
+                    "INSERT INTO used_nonces (scope, nonce, used_at) VALUES (?, ?, ?)",
+                    ("asset_tag_edit", non, ts),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO asset_policies
+                        (tenant_id, target_id, protected_classes, criticality,
+                         updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, target_id) DO UPDATE SET
+                        protected_classes=excluded.protected_classes,
+                        criticality=excluded.criticality,
+                        updated_at=excluded.updated_at
+                    """,
+                    (ten, tid, json.dumps(protected), crit, ts),
+                )
+                if emit_receipt:
+                    receipt = self._append_audit_receipt_tx(
+                        {
+                            "tenant_id": ten,
+                            "target_id": tid,
+                            "action": "asset_tag_edit",
+                            "protected_classes": protected,
+                            "criticality": crit,
+                            "nonce": non,
+                            "approver_pubkey_hex": pub_norm,
+                            "status": "updated",
+                            "updated_at": ts,
+                        },
+                        actor_id=actor,
+                        reason="signed_asset_tag_edit",
+                        created_at=ts,
+                    )
+        finally:
+            self._flush_deferred_rejections(deferred)
+        return {
+            "tenant_id": ten,
+            "target_id": tid,
+            "protected_classes": protected,
+            "criticality": crit,
+            "updated_at": ts,
+            "audit_receipt": receipt,
+        }
+
+    def update_asset_policy(
+        self,
+        tenant_id: str,
+        target_id: str,
+        asset_metadata: Mapping[str, Any],
+        *,
+        approver_pubkey_hex: str,
+        signature_hex: str,
+        nonce: str,
+        actor_id: str | None = None,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Signed update of asset criticality/protected-class tags with audit chain."""
+        ten = validate_ascii_identifier(tenant_id, "tenant_id")
+        tid = validate_ascii_identifier(target_id, "target_id")
+        protected = extract_protected_classes(asset_metadata)
+        crit = str(asset_metadata.get("criticality", "medium")).strip().lower()
+        ts = self._now(now_ts)
+        return self._apply_asset_policy_signed(
+            ten=ten,
+            tid=tid,
+            protected=protected,
+            crit=crit,
+            ts=ts,
+            approver_pubkey_hex=approver_pubkey_hex,
+            signature_hex=signature_hex,
+            nonce=nonce,
+            actor_id=actor_id,
+            emit_receipt=True,
+        )
 
     def register_asset_policy(
         self,
@@ -792,14 +1130,42 @@ class DurableGateway:
         target_id: str,
         asset_metadata: Mapping[str, Any],
         *,
+        approver_pubkey_hex: str | None = None,
+        signature_hex: str | None = None,
+        nonce: str | None = None,
+        actor_id: str | None = None,
         now_ts: int | None = None,
     ) -> dict[str, Any]:
-        """Persist protected asset class metadata (defense_ops/inventory compatible)."""
+        """Persist protected asset class metadata; edits to protected tags need sig."""
         ten = validate_ascii_identifier(tenant_id, "tenant_id")
         tid = validate_ascii_identifier(target_id, "target_id")
         protected = extract_protected_classes(asset_metadata)
         crit = str(asset_metadata.get("criticality", "medium")).strip().lower()
         ts = self._now(now_ts)
+        prior_row = self._conn.execute(
+            "SELECT protected_classes FROM asset_policies "
+            "WHERE tenant_id = ? AND target_id = ?",
+            (ten, tid),
+        ).fetchone()
+        must_sign = (
+            self.require_signed_asset_tags
+            or prior_row is not None
+            or approver_pubkey_hex is not None
+            or signature_hex is not None
+        )
+        if must_sign:
+            return self._apply_asset_policy_signed(
+                ten=ten,
+                tid=tid,
+                protected=protected,
+                crit=crit,
+                ts=ts,
+                approver_pubkey_hex=approver_pubkey_hex,
+                signature_hex=signature_hex,
+                nonce=nonce,
+                actor_id=actor_id,
+                emit_receipt=True,
+            )
         with self._write_tx():
             self._conn.execute(
                 """
@@ -872,6 +1238,8 @@ class DurableGateway:
         )
 
     def _get_active_approver_pubkeys(self, order_id: str) -> list[str]:
+        ext_state = self._load_external_state()
+        ext_revoked = ext_state.get("revoked_approvers", {})
         rows = self._conn.execute(
             """
             SELECT DISTINCT oa.approver_pubkey_hex
@@ -882,7 +1250,11 @@ class DurableGateway:
             """,
             (order_id,),
         ).fetchall()
-        return [str(item["approver_pubkey_hex"]) for item in rows]
+        return [
+            str(item["approver_pubkey_hex"])
+            for item in rows
+            if str(item["approver_pubkey_hex"]) not in ext_revoked
+        ]
 
     def _reject_to_analyst_queue(
         self,
@@ -903,8 +1275,9 @@ class DurableGateway:
         *,
         now_ts: int | None = None,
     ) -> None:
-        """Durably engage the kill switch in SQLite (and optional lockfile)."""
+        """Durably engage the kill switch in SQLite, external store, & lockfile."""
         ts = self._now(now_ts)
+        clean_reason = reason.strip() or "operator_kill_switch"
         with self._write_tx():
             self._conn.execute(
                 """
@@ -913,16 +1286,19 @@ class DurableGateway:
                 ON CONFLICT(key) DO UPDATE SET
                     value='1', updated_at=excluded.updated_at, reason=excluded.reason
                 """,
-                (ts, reason.strip() or "operator_kill_switch"),
+                (ts, clean_reason),
             )
+        ext_state = self._load_external_state()
+        ext_state["kill_switch"] = True
+        ext_state["kill_switch_reason"] = clean_reason
+        ext_state["kill_switch_updated_at"] = ts
+        self._save_external_state(ext_state)
         if self.kill_switch_file is not None:
             self.kill_switch_file.parent.mkdir(parents=True, exist_ok=True)
-            self.kill_switch_file.write_text(
-                reason.strip() or "operator_kill_switch", encoding="utf-8"
-            )
+            self.kill_switch_file.write_text(clean_reason, encoding="utf-8")
 
     def clear_kill_switch(self, *, now_ts: int | None = None) -> None:
-        """Clear the SQLite kill switch flag and optional lockfile."""
+        """Clear the SQLite kill switch flag, external store flag, and lockfile."""
         ts = self._now(now_ts)
         with self._write_tx():
             self._conn.execute(
@@ -934,12 +1310,19 @@ class DurableGateway:
                 """,
                 (ts,),
             )
+        ext_state = self._load_external_state()
+        if ext_state.get("kill_switch") or self.external_state_file is not None:
+            ext_state["kill_switch"] = False
+            ext_state["kill_switch_updated_at"] = ts
+            self._save_external_state(ext_state)
         if self.kill_switch_file is not None and self.kill_switch_file.exists():
             self.kill_switch_file.unlink()
 
     def is_kill_switch_engaged(self) -> bool:
-        """Return True if either the SQLite flag or out-of-band lockfile is active."""
+        """Return True if SQLite, external JSON store, or lockfile kill switch is on."""
         if self.kill_switch_file is not None and self.kill_switch_file.exists():
+            return True
+        if self._load_external_state().get("kill_switch") is True:
             return True
         row = self._conn.execute(
             "SELECT value FROM gateway_state WHERE key = 'kill_switch'"
@@ -995,9 +1378,10 @@ class DurableGateway:
         *,
         now_ts: int | None = None,
     ) -> None:
-        """Durably revoke a collector key across intake, approval, and execution."""
+        """Durably revoke a collector key across SQLite and external JSON store."""
         cid = validate_ascii_identifier(collector_id, "collector_id")
         ts = self._now(now_ts)
+        clean_reason = reason.strip() or "revoked"
         with self._write_tx():
             cur = self._conn.execute(
                 """
@@ -1005,10 +1389,17 @@ class DurableGateway:
                 SET revoked = 1, revoked_at = ?, revoke_reason = ?
                 WHERE collector_id = ?
                 """,
-                (ts, reason.strip() or "revoked", cid),
+                (ts, clean_reason, cid),
             )
             if cur.rowcount == 0:
                 raise KeyError(f"Unknown collector_id: {cid!r}")
+        if self.external_state_file is not None:
+            ext_state = self._load_external_state()
+            ext_state["revoked_collectors"][cid] = {
+                "revoked_at": ts,
+                "reason": clean_reason,
+            }
+            self._save_external_state(ext_state)
 
     def register_approver(self, pubkey_hex: str, display_name: str) -> None:
         """Register an Ed25519 approver public key."""
@@ -1030,9 +1421,10 @@ class DurableGateway:
         *,
         now_ts: int | None = None,
     ) -> None:
-        """Durably revoke an approver public key."""
+        """Durably revoke an approver public key in SQLite and external JSON store."""
         pub_norm = _validate_hex_bytes(pubkey_hex, 32, "approver public key").hex()
         ts = self._now(now_ts)
+        clean_reason = reason.strip() or "revoked"
         with self._write_tx():
             cur = self._conn.execute(
                 """
@@ -1040,10 +1432,17 @@ class DurableGateway:
                 SET revoked = 1, revoked_at = ?, revoke_reason = ?
                 WHERE pubkey_hex = ?
                 """,
-                (ts, reason.strip() or "revoked", pub_norm),
+                (ts, clean_reason, pub_norm),
             )
             if cur.rowcount == 0:
                 raise KeyError(f"Unknown approver pubkey_hex: {pub_norm!r}")
+        if self.external_state_file is not None:
+            ext_state = self._load_external_state()
+            ext_state["revoked_approvers"][pub_norm] = {
+                "revoked_at": ts,
+                "reason": clean_reason,
+            }
+            self._save_external_state(ext_state)
 
     def _get_active_collector(
         self,
@@ -1053,6 +1452,13 @@ class DurableGateway:
         *,
         defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
     ) -> sqlite3.Row:
+        if self._is_collector_revoked_external(collector_id):
+            reason = (
+                f"Revoked collector key {collector_id!r} (external store) "
+                f"rejected at {stage}"
+            )
+            self._emit_or_defer_rejection(proposal, reason, defer_queue)
+            raise KeyRevokedError(reason)
         row = self._conn.execute(
             "SELECT * FROM collector_keys WHERE collector_id = ?",
             (collector_id,),
@@ -1073,9 +1479,24 @@ class DurableGateway:
             """
             SELECT COUNT(*) AS cnt
             FROM execution_ledger
-            WHERE mode = ? AND executed_at > ?
+            WHERE mode = ?
+              AND executed_at > ?
+              AND COALESCE(budget_bucket, 'standard') = 'standard'
             """,
             (mode, window_start),
+        ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def _reserved_executions_in_last_hour(self, now_ts: int) -> int:
+        window_start = now_ts - _SECONDS_PER_HOUR
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM execution_ledger
+            WHERE executed_at > ?
+              AND budget_bucket = 'critical_reserve'
+            """,
+            (window_start,),
         ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
@@ -1085,31 +1506,80 @@ class DurableGateway:
         now_ts: int,
         proposal: Mapping[str, Any],
         *,
+        priority_tier: str = "standard",
         defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
-    ) -> None:
+    ) -> str:
+        if priority_tier not in PRIORITY_TIERS:
+            raise ValueError(
+                f"priority_tier must be one of {sorted(PRIORITY_TIERS)}, "
+                f"got {priority_tier!r}"
+            )
         cap = (
             self.auto_cap_per_hour if mode == "auto" else self.approved_cap_per_hour
         )
         used = self._executions_in_last_hour(mode, now_ts)
         if used >= cap:
-            reason = (
-                f"Blast-radius cap exhausted for mode={mode!r}: "
-                f"{used}/{cap} executions in trailing 1h"
+            tier_res = evaluate_tiered_budget(
+                mode=mode,
+                priority_tier=priority_tier,
+                standard_used=used,
+                standard_cap=cap,
+                reserved_used=self._reserved_executions_in_last_hour(now_ts),
+                reserved_cap=self.critical_reserve_cap_per_hour,
             )
+            if tier_res["allowed"]:
+                return str(tier_res["bucket"])
+            reason = str(tier_res["reason"])
             self._emit_or_defer_rejection(proposal, reason, defer_queue)
             raise BlastRadiusExceededError(reason)
+        return "standard"
+
+    def _assert_hysteresis_clear(
+        self,
+        *,
+        tenant_id: str,
+        target_id: str,
+        required_prior_state: str,
+        now_ts: int,
+        proposal: Mapping[str, Any],
+        defer_queue: list[tuple[Mapping[str, Any], str]] | None = None,
+    ) -> None:
+        if self.rollback_hysteresis_seconds <= 0:
+            return
+        tr_row = self._conn.execute(
+            """
+            SELECT last_state, transitioned_at
+            FROM target_transitions
+            WHERE tenant_id = ? AND target_id = ?
+            """,
+            (tenant_id, target_id),
+        ).fetchone()
+        if tr_row is None or str(tr_row["last_state"]) != required_prior_state:
+            return
+        elapsed = now_ts - int(tr_row["transitioned_at"])
+        if 0 <= elapsed < self.rollback_hysteresis_seconds:
+            remaining = self.rollback_hysteresis_seconds - elapsed
+            reason = (
+                f"hysteresis_cooldown_active: target {target_id!r} transitioned to "
+                f"{required_prior_state!r} {elapsed}s ago ({remaining}s remaining)"
+            )
+            self._emit_or_defer_rejection(proposal, reason, defer_queue)
+            raise GatewayValidationError(reason)
 
     def _count_valid_approvals(self, order_id: str) -> int:
-        row = self._conn.execute(
+        ext_revoked = self._load_external_state().get("revoked_approvers", {})
+        rows = self._conn.execute(
             """
-            SELECT COUNT(DISTINCT oa.approver_pubkey_hex) AS cnt
+            SELECT DISTINCT oa.approver_pubkey_hex
             FROM order_approvals oa
             JOIN approver_keys ak ON ak.pubkey_hex = oa.approver_pubkey_hex
             WHERE oa.order_id = ? AND ak.revoked = 0
             """,
             (order_id,),
-        ).fetchone()
-        return int(row["cnt"]) if row is not None else 0
+        ).fetchall()
+        return sum(
+            1 for r in rows if str(r["approver_pubkey_hex"]) not in ext_revoked
+        )
 
     def _validate_identifier_or_reject(
         self,
@@ -1137,6 +1607,7 @@ class DurableGateway:
         action: str,
         mode: str = "approved",
         required_approvals: int = 2,
+        priority_tier: str = "standard",
         asset_metadata: Mapping[str, Any] | None = None,
         risk_score: CompositeRiskScore | float | None = None,
         ttl_seconds: int | None = None,
@@ -1158,6 +1629,11 @@ class DurableGateway:
             )
         if mode not in _VALID_MODES:
             raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}, got {mode!r}")
+        if priority_tier not in PRIORITY_TIERS:
+            raise ValueError(
+                f"priority_tier must be one of {sorted(PRIORITY_TIERS)}, "
+                f"got {priority_tier!r}"
+            )
 
         summary = {
             "stage": "intake",
@@ -1167,6 +1643,7 @@ class DurableGateway:
             "tenant_id": str(tenant_id),
             "action": str(action),
             "mode": mode,
+            "priority_tier": priority_tier,
         }
         oid = self._validate_identifier_or_reject(order_id, "order_id", summary)
         cid = self._validate_identifier_or_reject(collector_id, "collector_id", summary)
@@ -1174,6 +1651,15 @@ class DurableGateway:
         ten = self._validate_identifier_or_reject(tenant_id, "tenant_id", summary)
         act = self._validate_action_or_reject(action, summary)
         self._assert_kill_switch_open(summary)
+
+        if act in CONTAINMENT_ACTIONS:
+            self._assert_hysteresis_clear(
+                tenant_id=ten,
+                target_id=tid,
+                required_prior_state="rolled_back",
+                now_ts=ts,
+                proposal=summary,
+            )
 
         merged_metadata = self._merge_asset_metadata(ten, tid, asset_metadata)
         policy = evaluate_gateway_policy(
@@ -1279,9 +1765,9 @@ class DurableGateway:
                     INSERT INTO orders (
                         order_id, collector_id, evidence_sha256, target_id, tenant_id,
                         action, mode, required_approvals, order_digest, status,
-                        created_at, ttl_seconds, containment_status
+                        created_at, ttl_seconds, containment_status, priority_tier
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                     """,
                     (
                         oid,
@@ -1296,6 +1782,7 @@ class DurableGateway:
                         status,
                         ts,
                         ttl_val,
+                        priority_tier,
                     ),
                 )
         finally:
@@ -1308,6 +1795,7 @@ class DurableGateway:
             "tenant_id": ten,
             "action": act,
             "mode": mode,
+            "priority_tier": priority_tier,
             "required_approvals": req_approvals,
             "ttl_seconds": ttl_val,
             "evidence_sha256": ev_sha256,
@@ -1370,7 +1858,9 @@ class DurableGateway:
                     reason = f"Unknown approver public key {pub_norm[:12]}..."
                     self._emit_or_defer_rejection(summary, reason, deferred)
                     raise EvidenceSignatureError(reason)
-                if approver["revoked"] == 1:
+                if approver["revoked"] == 1 or self._is_approver_revoked_external(
+                    pub_norm
+                ):
                     reason = f"Revoked approver public key {pub_norm[:12]}... rejected"
                     self._emit_or_defer_rejection(summary, reason, deferred)
                     raise KeyRevokedError(reason)
@@ -1519,8 +2009,22 @@ class DurableGateway:
                         err_cls = policy["error_cls"] or ProtectedAssetSafeStopError
                         raise err_cls(policy["reason"])
 
+                    order_tier = str(order["priority_tier"] or "standard")
+                    if order["action"] in CONTAINMENT_ACTIONS:
+                        self._assert_hysteresis_clear(
+                            tenant_id=str(order["tenant_id"]),
+                            target_id=str(order["target_id"]),
+                            required_prior_state="rolled_back",
+                            now_ts=ts,
+                            proposal=summary,
+                            defer_queue=deferred,
+                        )
                     self._assert_blast_radius_available(
-                        order["mode"], ts, summary, defer_queue=deferred
+                        order["mode"],
+                        ts,
+                        summary,
+                        priority_tier=order_tier,
+                        defer_queue=deferred,
                     )
 
                     lease_token = secrets.token_hex(16)
@@ -1564,6 +2068,7 @@ class DurableGateway:
 
         deferred: list[tuple[Mapping[str, Any], str]] = []
         active_approvers: list[str] = []
+        receipt: dict[str, Any] = {}
         try:
             with self._write_tx():
                 self._assert_kill_switch_open(summary, defer_queue=deferred)
@@ -1642,8 +2147,13 @@ class DurableGateway:
                     err_cls = policy["error_cls"] or ProtectedAssetSafeStopError
                     raise err_cls(policy["reason"])
 
-                self._assert_blast_radius_available(
-                    order["mode"], ts, summary, defer_queue=deferred
+                order_tier = str(order["priority_tier"] or "standard")
+                budget_bucket = self._assert_blast_radius_available(
+                    order["mode"],
+                    ts,
+                    summary,
+                    priority_tier=order_tier,
+                    defer_queue=deferred,
                 )
 
                 active_approvers = self._get_active_approver_pubkeys(oid)
@@ -1652,10 +2162,18 @@ class DurableGateway:
                     self._conn.execute(
                         """
                         INSERT INTO execution_ledger
-                            (order_id, mode, target_id, executed_at, lease_nonce)
-                        VALUES (?, ?, ?, ?, ?)
+                            (order_id, mode, target_id, executed_at, lease_nonce,
+                             budget_bucket)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (oid, order["mode"], order["target_id"], ts, stored_token),
+                        (
+                            oid,
+                            order["mode"],
+                            order["target_id"],
+                            ts,
+                            stored_token,
+                            budget_bucket,
+                        ),
                     )
                 except sqlite3.IntegrityError as exc:
                     reason = f"Execution lease replay blocked for order {oid!r}"
@@ -1674,39 +2192,49 @@ class DurableGateway:
                         lease_token = NULL,
                         lease_expires_at = NULL,
                         containment_status = 'applied',
-                        containment_expires_at = ?
+                        containment_expires_at = ?,
+                        applied_at = ?
                     WHERE order_id = ?
                     """,
-                    (containment_expires_at, oid),
+                    (containment_expires_at, ts, oid),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO target_transitions
+                        (tenant_id, target_id, last_state, transitioned_at)
+                    VALUES (?, ?, 'applied', ?)
+                    ON CONFLICT(tenant_id, target_id) DO UPDATE SET
+                        last_state='applied', transitioned_at=excluded.transitioned_at
+                    """,
+                    (order["tenant_id"], order["target_id"], ts),
+                )
+                receipt_body: dict[str, Any] = {
+                    "order_id": oid,
+                    "collector_id": order["collector_id"],
+                    "tenant_id": order["tenant_id"],
+                    "action": order["action"],
+                    "mode": order["mode"],
+                    "priority_tier": order_tier,
+                    "budget_bucket": budget_bucket,
+                    "target_id": order["target_id"],
+                    "evidence_sha256": order["evidence_sha256"],
+                    "order_digest": order["order_digest"],
+                    "approver_pubkeys": active_approvers,
+                    "executed_at": ts,
+                    "lease_nonce": stored_token,
+                    "status": "executed",
+                    "containment_status": "applied",
+                    "ttl_seconds": ttl_val,
+                    "expires_at": containment_expires_at,
+                }
+                receipt = self._append_audit_receipt_tx(
+                    receipt_body,
+                    actor_id=str(order["collector_id"]),
+                    reason="authorized_execution",
+                    created_at=ts,
                 )
         finally:
             self._flush_deferred_rejections(deferred)
-
-        receipt_body: dict[str, Any] = {
-            "schema": "audit_receipt_v1",
-            "sig_alg": DEFAULT_SIG_ALG,
-            "order_id": oid,
-            "collector_id": order["collector_id"],
-            "tenant_id": order["tenant_id"],
-            "action": order["action"],
-            "mode": order["mode"],
-            "target_id": order["target_id"],
-            "evidence_sha256": order["evidence_sha256"],
-            "order_digest": order["order_digest"],
-            "approver_pubkeys": active_approvers,
-            "executed_at": ts,
-            "lease_nonce": stored_token,
-            "status": "executed",
-            "containment_status": "applied",
-            "ttl_seconds": ttl_val,
-            "expires_at": containment_expires_at,
-        }
-        receipt_digest = hashlib.sha256(
-            json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode(
-                "ascii"
-            )
-        ).hexdigest()
-        receipt: dict[str, Any] = {**receipt_body, "receipt_sha256": receipt_digest}
 
         if executor is not None:
             if self.in_transaction:
@@ -1778,10 +2306,13 @@ class DurableGateway:
         approver_pubkey_hex: str,
         signature_hex: str,
         reason: str = "operator_rollback",
+        nonce: str | None = None,
+        actor_id: str | None = None,
+        require_bound_rollback: bool = False,
         now_ts: int | None = None,
         executor: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
-        """Signed rollback (applied -> rolled_back); never consumes blast-radius cap."""
+        """Signed rollback (applied -> rolled_back); cap-free, optional binding."""
         ts = self._now(now_ts)
         if not isinstance(reason, str):
             raise TypeError(
@@ -1803,8 +2334,26 @@ class DurableGateway:
         ).hex()
         summary["approver_pubkey_hex"] = pub_norm
 
+        is_bound = (
+            require_bound_rollback or nonce is not None or actor_id is not None
+        )
+        bound_nonce: str | None = None
+        resolved_actor = pub_norm[:16]
+        if is_bound:
+            if not nonce or not actor_id:
+                err_msg = "Bound rollback requires both 'nonce' and 'actor_id'"
+                self._reject_to_analyst_queue(summary, err_msg)
+                raise GatewayValidationError(err_msg)
+            bound_nonce = self._validate_identifier_or_reject(nonce, "nonce", summary)
+            resolved_actor = self._validate_identifier_or_reject(
+                actor_id, "actor_id", summary
+            )
+            summary["nonce"] = bound_nonce
+            summary["actor_id"] = resolved_actor
+
         deferred: list[tuple[Mapping[str, Any], str]] = []
         rollback_id = f"rb-{secrets.token_hex(8)}"
+        receipt: dict[str, Any] = {}
         try:
             with self._write_tx():
                 order_row = self._conn.execute(
@@ -1822,12 +2371,36 @@ class DurableGateway:
                     err_msg = f"Unknown approver public key {pub_norm[:12]}..."
                     self._emit_or_defer_rejection(summary, err_msg, deferred)
                     raise EvidenceSignatureError(err_msg)
-                if approver_row["revoked"] == 1:
+                if approver_row["revoked"] == 1 or self._is_approver_revoked_external(
+                    pub_norm
+                ):
                     err_msg = f"Revoked approver public key {pub_norm[:12]}... rejected"
                     self._emit_or_defer_rejection(summary, err_msg, deferred)
                     raise KeyRevokedError(err_msg)
 
-                msg = rollback_message(oid, str(order_row["order_digest"]), clean_reason)
+                if is_bound:
+                    assert bound_nonce is not None
+                    nonce_row = self._conn.execute(
+                        "SELECT nonce FROM used_nonces WHERE scope = ? AND nonce = ?",
+                        ("rollback", bound_nonce),
+                    ).fetchone()
+                    if nonce_row is not None:
+                        err_msg = f"Replay blocked: rollback nonce {bound_nonce!r}"
+                        self._emit_or_defer_rejection(summary, err_msg, deferred)
+                        raise EvidenceReplayError(err_msg)
+                    msg = bound_rollback_message(
+                        order_id=oid,
+                        order_digest=str(order_row["order_digest"]),
+                        target_id=str(order_row["target_id"]),
+                        nonce=bound_nonce,
+                        actor_id=resolved_actor,
+                        reason=clean_reason,
+                    )
+                else:
+                    msg = rollback_message(
+                        oid, str(order_row["order_digest"]), clean_reason
+                    )
+
                 try:
                     verify_ed25519_signature(pub_norm, msg, signature_hex)
                 except (EvidenceSignatureError, TypeError) as exc:
@@ -1845,6 +2418,21 @@ class DurableGateway:
                     self._emit_or_defer_rejection(summary, err_msg, deferred)
                     raise GatewayValidationError(err_msg)
 
+                self._assert_hysteresis_clear(
+                    tenant_id=str(order_row["tenant_id"]),
+                    target_id=str(order_row["target_id"]),
+                    required_prior_state="applied",
+                    now_ts=ts,
+                    proposal=summary,
+                    defer_queue=deferred,
+                )
+
+                if is_bound and bound_nonce is not None:
+                    self._conn.execute(
+                        "INSERT INTO used_nonces (scope, nonce, used_at) "
+                        "VALUES (?, ?, ?)",
+                        ("rollback", bound_nonce, ts),
+                    )
                 self._conn.execute(
                     """
                     UPDATE orders
@@ -1860,9 +2448,9 @@ class DurableGateway:
                     INSERT INTO rollback_ledger (
                         rollback_id, order_id, target_id, tenant_id, action,
                         approver_pubkey_hex, signature_hex, reason,
-                        transition_status, transitioned_at
+                        transition_status, transitioned_at, nonce, actor_id
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'rolled_back', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'rolled_back', ?, ?, ?)
                     """,
                     (
                         rollback_id,
@@ -1874,33 +2462,43 @@ class DurableGateway:
                         signature_hex.strip().lower(),
                         clean_reason,
                         ts,
+                        bound_nonce,
+                        resolved_actor,
                     ),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO target_transitions
+                        (tenant_id, target_id, last_state, transitioned_at)
+                    VALUES (?, ?, 'rolled_back', ?)
+                    ON CONFLICT(tenant_id, target_id) DO UPDATE SET
+                        last_state='rolled_back',
+                        transitioned_at=excluded.transitioned_at
+                    """,
+                    (order_row["tenant_id"], order_row["target_id"], ts),
+                )
+                receipt_body: dict[str, Any] = {
+                    "rollback_id": rollback_id,
+                    "order_id": oid,
+                    "tenant_id": order_row["tenant_id"],
+                    "target_id": order_row["target_id"],
+                    "action": f"rollback:{order_row['action']}",
+                    "previous_status": "applied",
+                    "status": "rolled_back",
+                    "containment_status": "rolled_back",
+                    "approver_pubkey_hex": pub_norm,
+                    "nonce": bound_nonce,
+                    "rolled_back_at": ts,
+                    "consumes_blast_radius_cap": False,
+                }
+                receipt = self._append_audit_receipt_tx(
+                    receipt_body,
+                    actor_id=resolved_actor,
+                    reason=clean_reason,
+                    created_at=ts,
                 )
         finally:
             self._flush_deferred_rejections(deferred)
-
-        receipt_body: dict[str, Any] = {
-            "schema": "audit_receipt_v1",
-            "sig_alg": DEFAULT_SIG_ALG,
-            "rollback_id": rollback_id,
-            "order_id": oid,
-            "tenant_id": order_row["tenant_id"],
-            "target_id": order_row["target_id"],
-            "action": f"rollback:{order_row['action']}",
-            "previous_status": "applied",
-            "status": "rolled_back",
-            "containment_status": "rolled_back",
-            "approver_pubkey_hex": pub_norm,
-            "reason": clean_reason,
-            "rolled_back_at": ts,
-            "consumes_blast_radius_cap": False,
-        }
-        receipt_digest = hashlib.sha256(
-            json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode(
-                "ascii"
-            )
-        ).hexdigest()
-        receipt: dict[str, Any] = {**receipt_body, "receipt_sha256": receipt_digest}
 
         if executor is not None:
             if self.in_transaction:
@@ -1916,7 +2514,7 @@ class DurableGateway:
         now_ts: int | None = None,
         executor: Callable[[dict[str, Any]], Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Auto-expire applied containments whose TTL has elapsed (cap-free)."""
+        """Expire elapsed TTL containments and route to human review (no reconnect)."""
         ts = self._now(now_ts)
         expired_items: list[dict[str, Any]] = []
         with self._write_tx():
@@ -1937,7 +2535,7 @@ class DurableGateway:
                 if exp_ts <= ts:
                     oid = str(due["order_id"])
                     rollback_id = f"exp-{secrets.token_hex(8)}"
-                    reason = "ttl_expired"
+                    reason = "ttl_expired_human_review_required"
                     self._conn.execute(
                         """
                         UPDATE orders
@@ -1953,9 +2551,9 @@ class DurableGateway:
                         INSERT INTO rollback_ledger (
                             rollback_id, order_id, target_id, tenant_id, action,
                             approver_pubkey_hex, signature_hex, reason,
-                            transition_status, transitioned_at
+                            transition_status, transitioned_at, nonce, actor_id
                         )
-                        VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, 'expired', ?)
+                        VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, 'expired', ?, NULL, ?)
                         """,
                         (
                             rollback_id,
@@ -1965,11 +2563,21 @@ class DurableGateway:
                             due["action"],
                             reason,
                             ts,
+                            "system:ttl_monitor",
                         ),
                     )
+                    self._conn.execute(
+                        """
+                        INSERT INTO target_transitions
+                            (tenant_id, target_id, last_state, transitioned_at)
+                        VALUES (?, ?, 'expired', ?)
+                        ON CONFLICT(tenant_id, target_id) DO UPDATE SET
+                            last_state='expired',
+                            transitioned_at=excluded.transitioned_at
+                        """,
+                        (due["tenant_id"], due["target_id"], ts),
+                    )
                     body: dict[str, Any] = {
-                        "schema": "audit_receipt_v1",
-                        "sig_alg": DEFAULT_SIG_ALG,
                         "rollback_id": rollback_id,
                         "order_id": oid,
                         "tenant_id": due["tenant_id"],
@@ -1985,15 +2593,36 @@ class DurableGateway:
                         ),
                         "expires_at": exp_ts,
                         "expired_at": ts,
-                        "reason": reason,
                         "consumes_blast_radius_cap": False,
+                        "auto_reconnect": False,
+                        "requires_human_review": True,
+                        "routed_to_analyst_queue": True,
+                        "next_action": "human_review_required",
                     }
-                    digest = hashlib.sha256(
-                        json.dumps(body, sort_keys=True, separators=(",", ":")).encode(
-                            "ascii"
-                        )
-                    ).hexdigest()
-                    expired_items.append({**body, "receipt_sha256": digest})
+                    chained = self._append_audit_receipt_tx(
+                        body,
+                        actor_id="system:ttl_monitor",
+                        reason=reason,
+                        created_at=ts,
+                    )
+                    expired_items.append(chained)
+
+        # Route expired containments to AnalystQueue outside the SQLite transaction.
+        for item in expired_items:
+            self.analyst_queue.enqueue_rejected_proposal(
+                {
+                    "stage": "ttl_expired",
+                    "order_id": item["order_id"],
+                    "target_id": item["target_id"],
+                    "tenant_id": item["tenant_id"],
+                    "auto_reconnect": False,
+                    "requires_human_review": True,
+                    "receipt_sha256": item["receipt_sha256"],
+                },
+                rejected_by="gateway",
+                reason="ttl_expired_human_review_required",
+                proposal_type="action",
+            )
 
         if executor is not None:
             if self.in_transaction:

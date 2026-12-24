@@ -1077,6 +1077,7 @@ def _copy_isolated_gateway_workspace(repo_root: Path, dst_dir: Path) -> None:
     file_list = (
         "gateway/__init__.py",
         "gateway/rev_c_controls.py",
+        "gateway/policy_check.py",
         "gateway/durable_gateway.py",
         "analysis/__init__.py",
         "analysis/sandbox_verify.py",

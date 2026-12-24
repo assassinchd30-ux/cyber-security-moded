@@ -8,6 +8,9 @@ Audit Fix 4:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
+import json
 import sys
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -28,6 +31,9 @@ from defense_ops.common import (
     utc_now,
     utc_now_iso,
 )
+
+SIGNED_HEARTBEAT_SCHEMA = "signed_sensor_heartbeat_v1"
+HEARTBEAT_SIG_ALG = "hmac-sha256"
 
 
 def create_heartbeat_event(
@@ -188,6 +194,278 @@ def evaluate_heartbeats(
         ),
         "latest_age_seconds": round(latest_age_seconds, 6),
     }
+
+
+def _require_strict_seq(seq: Any) -> int:
+    if isinstance(seq, bool) or not isinstance(seq, int):
+        raise OpsError(
+            f"seq must be a strict int >= 1 (bool rejected), got {type(seq).__name__}"
+        )
+    if seq < 1:
+        raise OpsError(f"seq must be >= 1, got {seq}")
+    return seq
+
+
+def _normalize_secret_key(secret_key: bytes | str, name: str = "secret_key") -> bytes:
+    if isinstance(secret_key, bytes):
+        raw = secret_key
+    elif isinstance(secret_key, str):
+        raw = secret_key.encode("utf-8")
+    else:
+        raise OpsError(
+            f"{name} must be bytes or str, got {type(secret_key).__name__}"
+        )
+    if len(raw) < 8:
+        raise OpsError(f"{name} must be at least 8 bytes")
+    return raw
+
+
+def _canonical_heartbeat_payload(beat: Mapping[str, Any]) -> bytes:
+    payload = {
+        "schema": str(beat.get("schema", SIGNED_HEARTBEAT_SCHEMA)),
+        "sig_alg": str(beat.get("sig_alg", HEARTBEAT_SIG_ALG)),
+        "sensor_id": str(beat.get("sensor_id", "")),
+        "seq": beat.get("seq"),
+        "sent": str(beat.get("sent", "")),
+        "host": str(beat.get("host", "")),
+        "source_ip": str(beat.get("source_ip", "")),
+    }
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+
+
+def sign_sensor_heartbeat(
+    sensor_id: str,
+    *,
+    seq: int,
+    sent_at: datetime | str | None = None,
+    secret_key: bytes | str,
+    host: str = "canary-01.lab.invalid",
+    source_ip: str = "192.0.2.10",
+) -> dict[str, Any]:
+    """Create an HMAC-SHA256 authenticated per-sensor heartbeat."""
+    if not isinstance(sensor_id, str) or not sensor_id.strip():
+        raise OpsError("sensor_id must be a non-empty string")
+    if not isinstance(host, str) or not host.strip():
+        raise OpsError("host must be a non-empty string")
+    if not isinstance(source_ip, str) or not source_ip.strip():
+        raise OpsError("source_ip must be a non-empty string")
+    seq_i = _require_strict_seq(seq)
+    key = _normalize_secret_key(secret_key)
+    ts = utc_now() if sent_at is None else parse_utc_timestamp(sent_at, "sent_at")
+    beat: dict[str, Any] = {
+        "schema": SIGNED_HEARTBEAT_SCHEMA,
+        "sig_alg": HEARTBEAT_SIG_ALG,
+        "event_type": "signed_sensor_heartbeat",
+        "sensor_id": sensor_id.strip(),
+        "seq": seq_i,
+        "sent": utc_now_iso(ts),
+        "host": host.strip(),
+        "source_ip": source_ip.strip(),
+    }
+    sig = hmac.new(key, _canonical_heartbeat_payload(beat), hashlib.sha256).hexdigest()
+    beat["sig"] = sig
+    return beat
+
+
+def verify_sensor_heartbeat(
+    beat: Mapping[str, Any],
+    *,
+    sensor_keys: Mapping[str, bytes | str],
+) -> tuple[bool, str]:
+    """Verify HMAC-SHA256 signature and schema of a per-sensor heartbeat."""
+    if not isinstance(beat, Mapping):
+        return False, "invalid_record"
+    if beat.get("schema") != SIGNED_HEARTBEAT_SCHEMA:
+        return False, "invalid_schema"
+    if beat.get("sig_alg") != HEARTBEAT_SIG_ALG:
+        return False, "invalid_sig_alg"
+    sensor_id = beat.get("sensor_id")
+    if not isinstance(sensor_id, str) or not sensor_id.strip():
+        return False, "missing_sensor_id"
+    sid = sensor_id.strip()
+    if sid not in sensor_keys:
+        return False, "unknown_sensor"
+    seq = beat.get("seq")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+        return False, "invalid_seq"
+    sig = beat.get("sig")
+    if not isinstance(sig, str) or len(sig) != 64:
+        return False, "invalid_sig_format"
+    sent_raw = beat.get("sent")
+    if not sent_raw:
+        return False, "missing_timestamp"
+    try:
+        parse_utc_timestamp(sent_raw, "sent")
+    except OpsError:
+        return False, "invalid_timestamp"
+
+    key = _normalize_secret_key(sensor_keys[sid], f"sensor_keys[{sid!r}]")
+    expected = hmac.new(
+        key, _canonical_heartbeat_payload(beat), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected, sig.lower()):
+        return False, "bad_signature"
+    return True, "ok"
+
+
+class SensorHeartbeatMonitor:
+    """Enforces unique per-sensor keys, monotonic seq/ts, and missed-beat alarms."""
+
+    def __init__(
+        self,
+        *,
+        interval_seconds: float = 60.0,
+        missed_intervals_threshold: int = 3,
+    ) -> None:
+        self.interval_seconds = require_strict_float(
+            interval_seconds, "interval_seconds", minimum=0.000001
+        )
+        if (
+            isinstance(missed_intervals_threshold, bool)
+            or not isinstance(missed_intervals_threshold, int)
+            or missed_intervals_threshold < 1
+        ):
+            raise OpsError("missed_intervals_threshold must be a strict int >= 1")
+        self.missed_intervals_threshold = missed_intervals_threshold
+        self._keys: dict[str, bytes] = {}
+        self._key_digests: dict[str, str] = {}
+        self._state: dict[str, dict[str, Any]] = {}
+        self.rejected_events: list[dict[str, Any]] = []
+
+    def register_sensor(
+        self,
+        sensor_id: str,
+        secret_key: bytes | str,
+        *,
+        registered_at: datetime | str | None = None,
+    ) -> None:
+        """Register a sensor with a strictly unique per-sensor HMAC key."""
+        if not isinstance(sensor_id, str) or not sensor_id.strip():
+            raise OpsError("sensor_id must be a non-empty string")
+        sid = sensor_id.strip()
+        if sid in self._keys:
+            raise OpsError(f"Sensor {sid!r} is already registered")
+        key = _normalize_secret_key(secret_key)
+        digest = hashlib.sha256(key).hexdigest()
+        if digest in self._key_digests:
+            other = self._key_digests[digest]
+            raise OpsError(
+                f"Duplicate secret key rejected: key already assigned to {other!r}"
+            )
+        reg_dt = (
+            utc_now()
+            if registered_at is None
+            else parse_utc_timestamp(registered_at, "registered_at")
+        )
+        self._keys[sid] = key
+        self._key_digests[digest] = sid
+        self._state[sid] = {
+            "last_seq": 0,
+            "last_valid_ts": reg_dt,
+            "last_received_at": reg_dt,
+            "accepted_count": 0,
+            "rejected_count": 0,
+        }
+
+    def ingest_heartbeat(
+        self,
+        beat: Mapping[str, Any],
+        *,
+        now: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Validate one heartbeat; never advance timers on rejected beats."""
+        now_dt = utc_now() if now is None else parse_utc_timestamp(now, "now")
+        ok, reason = verify_sensor_heartbeat(beat, sensor_keys=self._keys)
+        sid = str(beat.get("sensor_id", "")).strip() if isinstance(beat, Mapping) else ""
+        if not ok:
+            if sid in self._state:
+                self._state[sid]["rejected_count"] += 1
+            self.rejected_events.append(
+                {
+                    "sensor_id": sid,
+                    "reason": reason,
+                    "checked_at": utc_now_iso(now_dt),
+                }
+            )
+            return {"accepted": False, "sensor_id": sid, "reason": reason}
+
+        state = self._state[sid]
+        seq = int(beat["seq"])
+        sent_dt = parse_utc_timestamp(beat["sent"], "sent")
+        if seq <= int(state["last_seq"]):
+            state["rejected_count"] += 1
+            self.rejected_events.append(
+                {
+                    "sensor_id": sid,
+                    "reason": "replayed_or_non_monotonic_seq",
+                    "seq": seq,
+                    "last_seq": state["last_seq"],
+                    "checked_at": utc_now_iso(now_dt),
+                }
+            )
+            return {
+                "accepted": False,
+                "sensor_id": sid,
+                "reason": "replayed_or_non_monotonic_seq",
+            }
+        if sent_dt <= state["last_valid_ts"]:
+            state["rejected_count"] += 1
+            self.rejected_events.append(
+                {
+                    "sensor_id": sid,
+                    "reason": "non_monotonic_timestamp",
+                    "sent": utc_now_iso(sent_dt),
+                    "last_valid_ts": utc_now_iso(state["last_valid_ts"]),
+                    "checked_at": utc_now_iso(now_dt),
+                }
+            )
+            return {
+                "accepted": False,
+                "sensor_id": sid,
+                "reason": "non_monotonic_timestamp",
+            }
+
+        state["last_seq"] = seq
+        state["last_valid_ts"] = sent_dt
+        state["last_received_at"] = now_dt
+        state["accepted_count"] += 1
+        return {
+            "accepted": True,
+            "sensor_id": sid,
+            "reason": "ok",
+            "seq": seq,
+            "last_valid_ts": utc_now_iso(sent_dt),
+        }
+
+    def check_liveness(self, *, now: datetime | str | None = None) -> dict[str, Any]:
+        """Flag any registered sensor missing >= threshold heartbeat intervals."""
+        now_dt = utc_now() if now is None else parse_utc_timestamp(now, "now")
+        problems: list[dict[str, Any]] = []
+        for sid, state in sorted(self._state.items()):
+            elapsed = (now_dt - state["last_valid_ts"]).total_seconds()
+            missed = int(elapsed // self.interval_seconds) if elapsed >= 0.0 else 0
+            if missed >= self.missed_intervals_threshold:
+                problems.append(
+                    {
+                        "sensor_id": sid,
+                        "reason": "missed_heartbeats",
+                        "missed_intervals": missed,
+                        "elapsed_seconds": round(elapsed, 6),
+                        "last_valid_ts": utc_now_iso(state["last_valid_ts"]),
+                        "last_seq": int(state["last_seq"]),
+                    }
+                )
+        ok = len(problems) == 0
+        return {
+            "ok": ok,
+            "exit_code": EXIT_OK if ok else EXIT_PROBLEM,
+            "interval_seconds": self.interval_seconds,
+            "missed_intervals_threshold": self.missed_intervals_threshold,
+            "sensor_count": len(self._state),
+            "problems": problems,
+        }
 
 
 def main(argv: Sequence[str] | None = None) -> int:

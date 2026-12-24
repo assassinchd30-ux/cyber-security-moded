@@ -54,8 +54,13 @@ from gateway.rev_c_controls import (
     QuarantineQueue,
 )
 from pipeline.pre_model_gate import evaluate_pre_model_gate
+from pipeline.storm_dedup import (
+    SEVERITY_ID_TO_NAME,
+    SEVERITY_NAME_TO_ID,
+    StormDeduplicator,
+)
 from telemetry.correlate_graph import build_entity_subgraph
-from telemetry.ocsf_normalizer import normalize_stream
+from telemetry.ocsf_normalizer import normalize_stream_reconciled
 
 ALLOWED_DEFENSIVE_ACTIONS: frozenset[str] = frozenset(
     {
@@ -153,6 +158,51 @@ def evaluate_l1_l2_disagreement(
             float(l1_probability) if l1_probability is not None else None
         ),
         "calibrated_l1_probability": calibrated_prob,
+    }
+
+
+def _coerce_severity_id(value: int | str, name: str) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be int (1..5) or str (bool rejected)")
+    if isinstance(value, int):
+        if not 1 <= value <= 5:
+            raise ValueError(f"{name} int must be in [1, 5], got {value}")
+        return value
+    if isinstance(value, str):
+        key = value.strip().lower()
+        aliases: dict[str, int] = {
+            **SEVERITY_NAME_TO_ID,
+            "routine_benign": 1,
+            "benign": 1,
+            "high_priority_alert": 4,
+        }
+        if key in aliases:
+            return aliases[key]
+        raise ValueError(f"Unsupported {name} label: {value!r}")
+    raise TypeError(
+        f"{name} must be int (1..5) or str, got {type(value).__name__}"
+    )
+
+
+def enforce_severity_floor(
+    rule_severity: int | str,
+    model_severity: int | str,
+) -> dict[str, Any]:
+    """Enforce final_severity = max(rule_severity, model_severity) with no auto-close."""
+    rule_id = _coerce_severity_id(rule_severity, "rule_severity")
+    model_id = _coerce_severity_id(model_severity, "model_severity")
+    final_id = max(rule_id, model_id)
+    attempted_downgrade = model_id < rule_id
+    can_auto_close = not (rule_id >= 2 or attempted_downgrade)
+    return {
+        "rule_severity_id": rule_id,
+        "rule_severity": SEVERITY_ID_TO_NAME[rule_id],
+        "model_severity_id": model_id,
+        "model_severity": SEVERITY_ID_TO_NAME[model_id],
+        "final_severity_id": final_id,
+        "final_severity": SEVERITY_ID_TO_NAME[final_id],
+        "model_attempted_downgrade": attempted_downgrade,
+        "can_auto_close": can_auto_close,
     }
 
 _REDACT_DROP_KEYS: frozenset[str] = FORBIDDEN_ROLE_KEYS | frozenset(
@@ -739,8 +789,47 @@ class OfflinePipelineRunner:
             required_approvals, "required_approvals", minimum=0
         )
 
-        # (a) Telemetry ingestion -> OCSF -> DuckDB time-windowed subgraph.
-        ocsf_events = normalize_stream(raw_events)
+        # (a) Telemetry ingestion -> reconciled OCSF normalization.
+        rec = normalize_stream_reconciled(
+            raw_events, quarantine_queue=self.quarantine_queue
+        )
+        ocsf_events = rec["events"]
+        reconciliation = {k: v for k, v in rec.items() if k != "events"}
+        stage_order: list[str] = ["normalize"]
+        if not ocsf_events:
+            return {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "all_events_rejected",
+                "bypasses_ai": True,
+                "ai_invoked": False,
+                "executed": False,
+                "stage_order": stage_order,
+                "reconciliation": reconciliation,
+                "storm_dedup": None,
+                "subgraph_summary": None,
+                "redaction_report": None,
+                "triage": None,
+                "verification": None,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "queues": self._queue_counts(),
+            }
+
+        # (b) Layer-0 deterministic severity-floor check strictly BEFORE storm dedup.
+        layer0 = evaluate_layer0_gate(
+            ocsf_events, severity_floor=self.layer0_severity_floor
+        )
+        stage_order.append("layer0_severity")
+
+        storm_raw = StormDeduplicator(
+            window_seconds=max(1, self.window_seconds),
+            include_severity_in_key=True,
+            priority_lane_severity_floor=self.layer0_severity_floor,
+        ).deduplicate_batch(ocsf_events)
+        storm_dedup_summary = {k: v for k, v in storm_raw.items() if k != "incidents"}
+        stage_order.append("storm_dedup")
+
         subgraph = build_entity_subgraph(
             ocsf_events,
             window_seconds=self.window_seconds,
@@ -748,10 +837,6 @@ class OfflinePipelineRunner:
             max_hops=max_hops,
         )
 
-        # (b) Layer-0 deterministic severity-floor check (bypasses AI completely).
-        layer0 = evaluate_layer0_gate(
-            ocsf_events, severity_floor=self.layer0_severity_floor
-        )
         if layer0["triggered"]:
             aq_entry = self.analyst_queue.enqueue_layer0_alert(
                 {
@@ -760,6 +845,8 @@ class OfflinePipelineRunner:
                     "max_severity_id": layer0["max_severity_id"],
                     "trigger_events": layer0["trigger_events"],
                     "subgraph_summary": subgraph["summary"],
+                    "storm_dedup": storm_dedup_summary,
+                    "reconciliation": reconciliation,
                 },
                 severity=layer0["severity"],
                 reason=layer0["reason"],
@@ -771,6 +858,9 @@ class OfflinePipelineRunner:
                 "bypasses_ai": True,
                 "ai_invoked": False,
                 "executed": False,
+                "stage_order": stage_order,
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
                 "layer0": layer0,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": None,
@@ -785,6 +875,7 @@ class OfflinePipelineRunner:
         # (b2) Deterministic Stage 2 pre-model gate (entropy/Z-score + L0 Prompt-Guard).
         pre_gate: dict[str, Any] | None = None
         if pre_model_gate_enabled:
+            stage_order.append("pre_model_gate")
             pre_gate = evaluate_pre_model_gate(
                 ocsf_events,
                 baseline_counts=baseline_counts,
@@ -808,6 +899,9 @@ class OfflinePipelineRunner:
                     "bypasses_ai": True,
                     "ai_invoked": False,
                     "executed": False,
+                    "stage_order": stage_order,
+                    "reconciliation": reconciliation,
+                    "storm_dedup": storm_dedup_summary,
                     "pre_model_gate": pre_gate,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": None,
@@ -878,6 +972,9 @@ class OfflinePipelineRunner:
                     "bypasses_ai": False,
                     "ai_invoked": True,
                     "executed": False,
+                    "stage_order": [*stage_order, "triage", "l1_l2_disagreement"],
+                    "reconciliation": reconciliation,
+                    "storm_dedup": storm_dedup_summary,
                     "pre_model_gate": pre_gate,
                     "l1_l2_calibration": l1_l2_calibration,
                     "subgraph_summary": subgraph["summary"],
@@ -889,6 +986,59 @@ class OfflinePipelineRunner:
                     "analyst_queue_entry": aq_entry,
                     "queues": self._queue_counts(),
                 }
+
+        # (c3) Deterministic severity floor: model may never lower/close rule alerts.
+        rule_max_sev = max(
+            (
+                int(ev.get("severity_id", 1))
+                for ev in ocsf_events
+                if isinstance(ev.get("severity_id"), int)
+                and not isinstance(ev.get("severity_id"), bool)
+            ),
+            default=1,
+        )
+        severity_floor = enforce_severity_floor(
+            rule_severity=rule_max_sev,
+            model_severity=str(triage["trace"].get("priority", "routine_benign")),
+        )
+        if severity_floor["model_attempted_downgrade"]:
+            downgrade_reason = (
+                "severity_floor_downgrade_blocked: "
+                f"rule={severity_floor['rule_severity']} > "
+                f"model={severity_floor['model_severity']}"
+            )
+            aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                {
+                    "run_id": resolved_run_id,
+                    "proposal": proposal,
+                    "severity_floor": severity_floor,
+                },
+                rejected_by="verifier",
+                reason=downgrade_reason,
+                proposal_type=proposal_type,
+            )
+            return {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "severity_floor_downgrade_blocked",
+                "bypasses_ai": False,
+                "ai_invoked": True,
+                "executed": False,
+                "stage_order": [*stage_order, "triage", "severity_floor"],
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "pre_model_gate": pre_gate,
+                "l1_l2_calibration": l1_l2_calibration,
+                "severity_floor": severity_floor,
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": redaction_report,
+                "triage": triage,
+                "verification": None,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "analyst_queue_entry": aq_entry,
+                "queues": self._queue_counts(),
+            }
 
         # (d1) Critic policy gate -> rejected proposals go to AnalystQueue.
         if not critic["approved"]:
@@ -905,6 +1055,10 @@ class OfflinePipelineRunner:
                 "bypasses_ai": False,
                 "ai_invoked": True,
                 "executed": False,
+                "stage_order": [*stage_order, "triage", "severity_floor", "critic"],
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "severity_floor": severity_floor,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
                 "triage": triage,
@@ -945,6 +1099,10 @@ class OfflinePipelineRunner:
                     "bypasses_ai": False,
                     "ai_invoked": True,
                     "executed": False,
+                    "stage_order": [*stage_order, "triage", "severity_floor", "verify"],
+                    "reconciliation": reconciliation,
+                    "storm_dedup": storm_dedup_summary,
+                    "severity_floor": severity_floor,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
                     "triage": triage,
@@ -972,6 +1130,10 @@ class OfflinePipelineRunner:
                     "bypasses_ai": False,
                     "ai_invoked": True,
                     "executed": False,
+                    "stage_order": [*stage_order, "triage", "severity_floor", "verify"],
+                    "reconciliation": reconciliation,
+                    "storm_dedup": storm_dedup_summary,
+                    "severity_floor": severity_floor,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
                     "triage": triage,
@@ -1071,6 +1233,10 @@ class OfflinePipelineRunner:
                 "executed": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
+                "stage_order": [*stage_order, "triage", "severity_floor", "gateway"],
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "severity_floor": severity_floor,
                 "pre_model_gate": pre_gate,
                 "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
@@ -1120,6 +1286,10 @@ class OfflinePipelineRunner:
                 "executed": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
+                "stage_order": [*stage_order, "triage", "severity_floor", "executor"],
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "severity_floor": severity_floor,
                 "pre_model_gate": pre_gate,
                 "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
@@ -1139,6 +1309,10 @@ class OfflinePipelineRunner:
             "bypasses_ai": False,
             "ai_invoked": True,
             "executed": True,
+            "stage_order": [*stage_order, "triage", "severity_floor", "execute"],
+            "reconciliation": reconciliation,
+            "storm_dedup": storm_dedup_summary,
+            "severity_floor": severity_floor,
             "pre_model_gate": pre_gate,
             "l1_l2_calibration": l1_l2_calibration,
             "subgraph_summary": subgraph["summary"],

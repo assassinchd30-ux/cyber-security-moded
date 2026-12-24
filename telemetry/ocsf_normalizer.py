@@ -1127,6 +1127,53 @@ def normalize_stream(
     return [normalize_record(record, source=source) for record in records]
 
 
+def normalize_stream_reconciled(
+    records: Iterable[Any],
+    *,
+    source: str | None = None,
+    quarantine_queue: Any = None,
+) -> dict[str, Any]:
+    """Normalize every record independently with strict input == ok + rejected math."""
+    events: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    input_count = 0
+
+    for idx, record in enumerate(records):
+        input_count += 1
+        try:
+            events.append(normalize_record(record, source=source))
+        except Exception as exc:  # noqa: BLE001 — isolate per-record parser failures
+            err_msg = str(exc).strip()[:240] or type(exc).__name__
+            failure_entry = {
+                "index": idx,
+                "error_type": type(exc).__name__,
+                "error_message": err_msg,
+                "raw_type": type(record).__name__,
+                "sanitized": True,
+                "redacted": True,
+            }
+            rejected.append(failure_entry)
+            if quarantine_queue is not None:
+                quarantine_queue.enqueue(
+                    failure_entry,
+                    category="failed_run",
+                    reason=f"normalize_rejected:{type(exc).__name__}",
+                )
+
+    normalized_count = len(events)
+    rejected_count = len(rejected)
+    assert input_count == normalized_count + rejected_count
+    return {
+        "schema": "ocsf_reconciliation_v1",
+        "input_count": input_count,
+        "normalized_count": normalized_count,
+        "rejected_count": rejected_count,
+        "reconciled": True,
+        "events": events,
+        "rejected": rejected,
+    }
+
+
 def _load_records(path: Path) -> list[dict[str, Any]]:
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".jsonl":
