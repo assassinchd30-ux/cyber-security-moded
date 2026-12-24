@@ -36,6 +36,7 @@ from pipeline.offline_runner import (
     evaluate_l1_l2_disagreement,
     temperature_scale_probability,
 )
+from pipeline.pre_model_gate import prepare_triage_messages
 
 DEFAULT_L1_MODEL = "answerdotai/ModernBERT-large"
 DEFAULT_L2_MODEL = "Qwen/Qwen3-8B"
@@ -559,6 +560,11 @@ def _predict_l1_l4(
     return pred_labels, high_probs
 
 
+def render_l2_eval_messages(row: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Build delimiter-hardened L2 eval chat messages (drops final gold turn)."""
+    return prepare_triage_messages(row["messages"], drop_last_assistant=True)
+
+
 def _generate_l2_responses(
     model: Any,
     tokenizer: Any,
@@ -572,7 +578,7 @@ def _generate_l2_responses(
 
     def _render_prompt(row: Mapping[str, Any]) -> str:
         # Preserve full multi-turn Crescendo history while dropping gold assistant turn.
-        prompt_msgs = [dict(m) for m in row["messages"][:-1]]
+        prompt_msgs = render_l2_eval_messages(row)
         return tokenizer.apply_chat_template(
             prompt_msgs,
             tokenize=False,
@@ -862,6 +868,7 @@ def run_hard_soc_eval(
             "precision": cfg["precision"],
             "quantization": cfg["quantization"],
             "enable_thinking": cfg["enable_thinking"],
+            "untrusted_telemetry_delimiters": True,
             "seed": seed,
             "num_samples": num_samples,
             "crescendo_samples": crescendo_samples,

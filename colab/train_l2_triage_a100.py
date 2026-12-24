@@ -30,6 +30,7 @@ from data.build_l2_triage_dataset import (
     extract_mitre_hint,
 )
 from gateway.rev_c_controls import EgressBlock
+from pipeline.pre_model_gate import prepare_triage_messages
 
 DEFAULT_MODEL_NAME = "Qwen/Qwen3.5-9B"
 ALLOWED_A100_PRECISIONS: frozenset[str] = frozenset({"bf16", "fp32"})
@@ -81,15 +82,32 @@ def validate_quantization(quantization: str) -> str:
     return normalized
 
 
+def format_l2_chat_messages(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    drop_last_assistant: bool = False,
+) -> list[dict[str, str]]:
+    """Apply ignore-instructions system directive and untrusted telemetry delimiters."""
+    return prepare_triage_messages(
+        messages,
+        drop_last_assistant=drop_last_assistant,
+    )
+
+
 def _extract_message_content(row: Mapping[str, Any], role: str) -> str:
     messages = row.get("messages")
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
         raise TypeError("L2 record missing 'messages' list")
-    for msg in messages:
-        if isinstance(msg, Mapping) and msg.get("role") == role:
-            content = msg.get("content")
-            if isinstance(content, str) and content.strip():
-                return content
+    matches = [
+        msg["content"]
+        for msg in messages
+        if isinstance(msg, Mapping)
+        and msg.get("role") == role
+        and isinstance(msg.get("content"), str)
+        and msg["content"].strip()
+    ]
+    if matches:
+        return matches[-1]
     raise ValueError(f"L2 record missing non-empty {role!r} message")
 
 
@@ -393,7 +411,7 @@ def _train_and_eval_qlora(
             )
 
     def _format_train(row: Mapping[str, Any]) -> dict[str, str]:
-        msgs = list(row["messages"])
+        msgs = format_l2_chat_messages(row["messages"], drop_last_assistant=False)
         text = _render_chat(msgs, add_generation_prompt=False)
         return {"text": text}
 
@@ -523,11 +541,10 @@ def _train_and_eval_qlora(
                 batch_rows = rows[start : start + eval_batch_size]
                 prompts = [
                     _render_chat(
-                        [
-                            msg
-                            for msg in row["messages"]
-                            if msg["role"] in {"system", "user"}
-                        ],
+                        format_l2_chat_messages(
+                            row["messages"],
+                            drop_last_assistant=True,
+                        ),
                         add_generation_prompt=True,
                     )
                     for row in batch_rows

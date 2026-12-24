@@ -32,10 +32,19 @@ _EXPORTS: dict[str, str] = {
     "score_beacon_periodicity": "pipeline.pre_model_gate",
     "shannon_entropy": "pipeline.pre_model_gate",
     "StormDeduplicator": "pipeline.storm_dedup",
+    "UNTRUSTED_TELEMETRY_CLOSE": "pipeline.pre_model_gate",
+    "UNTRUSTED_TELEMETRY_OPEN": "pipeline.pre_model_gate",
+    "UNTRUSTED_TELEMETRY_SYSTEM_DIRECTIVE": "pipeline.pre_model_gate",
+    "harden_system_prompt": "pipeline.pre_model_gate",
+    "prepare_triage_messages": "pipeline.pre_model_gate",
+    "wrap_untrusted_telemetry": "pipeline.pre_model_gate",
 }
 
 __all__ = [
     "ALLOWED_DEFENSIVE_ACTIONS",
+    "UNTRUSTED_TELEMETRY_CLOSE",
+    "UNTRUSTED_TELEMETRY_OPEN",
+    "UNTRUSTED_TELEMETRY_SYSTEM_DIRECTIVE",
     "ApproverCredentials",
     "ArtifactVerificationError",
     "CollectorCredentials",
@@ -51,7 +60,9 @@ __all__ = [
     "evaluate_pre_model_gate",
     "extract_claimed_entities",
     "extract_evidence_inventory",
+    "harden_system_prompt",
     "match_ja4_fingerprints",
+    "prepare_triage_messages",
     "redact_for_quarantined_model",
     "scan_l0_prompt_guard",
     "score_beacon_periodicity",
@@ -60,6 +71,7 @@ __all__ = [
     "temperature_scale_probability",
     "verify_claim_grounding",
     "verify_safetensors_artifact",
+    "wrap_untrusted_telemetry",
     "write_sha256_manifest",
 ]
 
