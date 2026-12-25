@@ -18,12 +18,14 @@ import pytest
 from colab.train_l1_guardrail import load_split_jsonl
 from colab.train_l2_triage_a100 import load_l2_jsonl, parse_and_validate_triage_json
 from data.fetch_m14_real_telemetry import (
+    _BENIGN_USER_SESSION_PROCS,
     DEFAULT_HARD_SOC_SEED,
     DEFAULT_UNSEEN_OOD_SEED,
     EVTX_ATTACK_SAMPLES_CONSTRAINT,
     OTRF_RAW_PREFIX,
     SPLUNK_MEDIA_PREFIX,
     PublicCapture,
+    _select_balanced_from_groups,
     assert_zero_m14_leakage,
     audit_m14_real_splits,
     build_m14_dataset_from_captures,
@@ -1092,3 +1094,211 @@ def test_build_m14_enforces_zero_cross_split_masked_template_overlap(
             gold_rows=splits["gold"],
             prior_refs={},
         )
+
+
+def test_benign_user_session_procs_users_paths_vs_hostile_tools() -> None:
+    expected_allow = {
+        "msedge.exe",
+        "filesyncconfig.exe",
+        "onedrive.exe",
+        "taskhostw.exe",
+        "backgroundtaskhost.exe",
+        "runtimebroker.exe",
+        "explorer.exe",
+        "svchost.exe",
+        "searchapp.exe",
+        "searchindexer.exe",
+    }
+    assert expected_allow == _BENIGN_USER_SESSION_PROCS
+
+    def _norm_sysmon(eid: int, **fields: Any) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "EventID": eid,
+            "UtcTime": "2026-11-05 12:00:00.000",
+            "Computer": "WORKSTATION77",
+        }
+        rec.update(fields)
+        return normalize_record(rec)
+
+    benign_cases = [
+        _norm_sysmon(
+            1,
+            Image="C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+            ParentImage="C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+            CommandLine="msedge.exe --type=utility --user-data-dir=C:\\Users\\acct\\AppData\\Local\\Microsoft\\Edge\\User Data",
+        ),
+        _norm_sysmon(
+            11,
+            Image="C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+            TargetFilename="C:\\Users\\acct\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Cache\\f_001.tmp",
+        ),
+        _norm_sysmon(
+            7,
+            Image="C:\\Users\\acct\\AppData\\Local\\Microsoft\\OneDrive\\FileSyncConfig.exe",
+            ImageLoaded="C:\\Users\\acct\\AppData\\Local\\Microsoft\\OneDrive\\26.0\\FileSyncShell64.dll",
+            Signed="true",
+        ),
+        _norm_sysmon(
+            10,
+            SourceImage="C:\\Users\\acct\\AppData\\Local\\Microsoft\\OneDrive\\FileSyncConfig.exe",
+            TargetImage="C:\\Windows\\explorer.exe",
+            GrantedAccess="0x1000",
+        ),
+        _norm_sysmon(
+            12,
+            Image="C:\\Users\\acct\\AppData\\Local\\Microsoft\\OneDrive\\FileSyncConfig.exe",
+            TargetObject="HKCU\\Software\\Microsoft\\OneDrive\\Accounts\\Business1",
+        ),
+        _norm_sysmon(
+            13,
+            Image="C:\\Users\\acct\\AppData\\Local\\Microsoft\\OneDrive\\FileSyncConfig.exe",
+            TargetObject="HKCU\\Software\\Microsoft\\OneDrive\\Accounts\\Business1\\UserFolder",
+            Details="C:\\Users\\acct\\OneDrive",
+        ),
+        _norm_sysmon(
+            11,
+            Image="C:\\Windows\\System32\\taskhostw.exe",
+            TargetFilename="C:\\Users\\acct\\AppData\\Local\\Temp\\state_cache.tmp",
+        ),
+    ]
+    for ev in benign_cases:
+        assert classify_real_event(ev) == "routine_benign", ev
+
+    # svchost.exe targeting an attack binary must never become routine_benign.
+    svchost_to_attack = _norm_sysmon(
+        10,
+        SourceImage="C:\\Windows\\System32\\svchost.exe",
+        TargetImage="C:\\Users\\acct\\Downloads\\happy_image.jpeg.exe",
+        GrantedAccess="0x1000",
+    )
+    assert classify_real_event(svchost_to_attack) is None
+
+    # Hostile binaries touching \Users\ must stay high_priority_alert.
+    hostile_high_cases = [
+        _norm_sysmon(
+            3,
+            Image="C:\\Users\\acct\\AppData\\Local\\Temp\\payload.exe",
+            DestinationPort=8080,
+            DestinationIp="198.51.100.40",
+        ),
+        _norm_sysmon(
+            7,
+            Image="C:\\Users\\acct\\Downloads\\payload.exe",
+            ImageLoaded="C:\\Users\\acct\\AppData\\Local\\foo.dll",
+            Signed="false",
+        ),
+        _norm_sysmon(
+            10,
+            SourceImage="C:\\Users\\acct\\Downloads\\payload.exe",
+            TargetImage="C:\\Windows\\System32\\lsass.exe",
+            GrantedAccess="0x1010",
+        ),
+        _norm_sysmon(
+            1,
+            Image="C:\\Users\\acct\\Downloads\\purplesharp.exe",
+            CommandLine="purplesharp.exe /t T1003",
+        ),
+        _norm_sysmon(
+            11,
+            Image="C:\\Users\\acct\\Downloads\\purplesharp.exe",
+            TargetFilename="C:\\Users\\acct\\AppData\\Local\\Temp\\drop.exe",
+        ),
+        _norm_sysmon(
+            1,
+            Image="C:\\Users\\acct\\Downloads\\rubeus.exe",
+            CommandLine="rubeus.exe dump",
+        ),
+        _norm_sysmon(
+            10,
+            SourceImage="C:\\Users\\acct\\Downloads\\rubeus.exe",
+            TargetImage="C:\\Windows\\System32\\lsass.exe",
+            GrantedAccess="0x1010",
+        ),
+    ]
+    for ev in hostile_high_cases:
+        assert classify_real_event(ev) == "high_priority_alert", ev
+
+    # Other OTRF attack binaries touching \Users\ must never be routine_benign.
+    for tool in (
+        "winx64_payload.exe",
+        "grunthttp.exe",
+        "happy_image.jpeg.exe",
+        "wardog.exe",
+        "seatbelt.exe",
+    ):
+        for ev in (
+            _norm_sysmon(
+                1,
+                Image=f"C:\\Users\\acct\\Downloads\\{tool}",
+                CommandLine=f"{tool} --run",
+            ),
+            _norm_sysmon(
+                11,
+                Image=f"C:\\Users\\acct\\Downloads\\{tool}",
+                TargetFilename="C:\\Users\\acct\\AppData\\Local\\Temp\\cache.tmp",
+            ),
+        ):
+            assert classify_real_event(ev) != "routine_benign", (tool, ev)
+
+
+def test_select_balanced_from_groups_matches_per_event_code() -> None:
+    cap = _make_capture("ec_bal")
+    pools: dict[str, dict[str, list[tuple[PublicCapture, dict[str, Any]]]]] = {
+        f"grp-{g}": {"high_priority_alert": [], "routine_benign": []}
+        for g in range(3)
+    }
+
+    def _add(ec: str, label: str, count: int) -> None:
+        for i in range(count):
+            gid = f"grp-{i % 3}"
+            ev = {
+                "raw_source": "sysmon",
+                "class_uid": 1007 if ec == "1" else 201001,
+                "metadata": {"event_code": ec},
+                "process": {"name": f"C:\\Windows\\System32\\p_{ec}_{i}.exe"},
+            }
+            pools[gid][label].append((cap, ev))
+
+    _add("1", "high_priority_alert", 30)
+    _add("1", "routine_benign", 5)
+    _add("7", "high_priority_alert", 6)
+    _add("7", "routine_benign", 40)
+    _add("11", "high_priority_alert", 10)
+    _add("11", "routine_benign", 35)
+    _add("13", "high_priority_alert", 25)
+    _add("13", "routine_benign", 8)
+    _add("8", "high_priority_alert", 10)
+    _add("22", "routine_benign", 10)
+
+    sel_all = _select_balanced_from_groups(
+        pools, list(pools), per_class_limit=None, seed=42
+    )
+    assert len(sel_all) == 58
+    counts_all: dict[str, Counter[str]] = {}
+    for _, _, ev, lbl in sel_all:
+        ec = str(ev["metadata"]["event_code"])
+        counts_all.setdefault(ec, Counter())[lbl] += 1
+    assert counts_all == {
+        "1": Counter({"high_priority_alert": 5, "routine_benign": 5}),
+        "7": Counter({"high_priority_alert": 6, "routine_benign": 6}),
+        "11": Counter({"high_priority_alert": 10, "routine_benign": 10}),
+        "13": Counter({"high_priority_alert": 8, "routine_benign": 8}),
+    }
+    assert "8" not in counts_all
+    assert "22" not in counts_all
+
+    sel_cap = _select_balanced_from_groups(
+        pools, list(pools), per_class_limit=16, seed=42
+    )
+    assert len(sel_cap) == 32
+    counts_cap: dict[str, Counter[str]] = {}
+    for _, _, ev, lbl in sel_cap:
+        ec = str(ev["metadata"]["event_code"])
+        counts_cap.setdefault(ec, Counter())[lbl] += 1
+    assert sum(c["high_priority_alert"] for c in counts_cap.values()) == 16
+    assert sum(c["routine_benign"] for c in counts_cap.values()) == 16
+    for ec, c in counts_cap.items():
+        assert c["high_priority_alert"] == c["routine_benign"], (ec, c)
+    assert "8" not in counts_cap
+    assert "22" not in counts_cap

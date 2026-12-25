@@ -1391,6 +1391,28 @@ _BENIGN_SYSTEM_PROCS: tuple[str, ...] = (
     "securityhealthservice.exe", "sdiagnhost.exe", "systemsettings.exe",
     "applicationframehost.exe", "shellexperiencehost.exe",
 )
+_BENIGN_USER_SESSION_PROCS: frozenset[str] = frozenset(
+    {
+        "msedge.exe",
+        "filesyncconfig.exe",
+        "onedrive.exe",
+        "taskhostw.exe",
+        "backgroundtaskhost.exe",
+        "runtimebroker.exe",
+        "explorer.exe",
+        "svchost.exe",
+        "searchapp.exe",
+        "searchindexer.exe",
+    }
+)
+_BENIGN_TRUSTED_PROCS: frozenset[str] = (
+    frozenset(_BENIGN_SYSTEM_PROCS) | _BENIGN_USER_SESSION_PROCS
+)
+_BENIGN_USER_FILE_DENY_EXTS: tuple[str, ...] = (
+    ".exe", ".dll", ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe",
+    ".js", ".jse", ".sct", ".xsl", ".xll", ".dmp", ".hta", ".msi",
+    ".msp", ".scr", ".lnk", ".sys", ".cpl", ".chm",
+)
 _SUSP_FILE_MARKERS: tuple[str, ...] = (
     "mimikatz", "dumpert", "procdump", "lsass", "ntds.dit", "sam.save",
     "system.save", "security.save", ".dmp", ".sct", ".xsl", ".hta",
@@ -1399,7 +1421,9 @@ _SUSP_FILE_MARKERS: tuple[str, ...] = (
     "processherpaderping",
 )
 _ATTACK_ARTIFACT_TOKENS: tuple[str, ...] = (
-    "payload.exe", "grunthttp", "grunt", "covenant", "mimikatz", "dumpert",
+    "payload.exe", "winx64_payload.exe", "happy_image.jpeg.exe", "wardog.exe",
+    "moveexcel4", "moveexcelxll", "movewmi",
+    "grunthttp", "grunt", "covenant", "mimikatz", "dumpert",
     "procdump", "nanodump", "sharpdump", "rubeus", "seatbelt", "sharpview",
     "sharpsc", "sharpwmi", "psexec", "empire", "powerdump", "ninjacopy",
     "bloodhound", "sharphound", "purplesharp", "meterpreter", "metasploit",
@@ -1473,6 +1497,7 @@ def _classify_real_event_raw(event: Mapping[str, Any]) -> str | None:
     parent_name = str(parent.get("name", "")).lower()
     cmd = str(proc.get("cmd_line", "")).lower()
     fpath = str(file_obj.get("path", "")).lower()
+    details = str(meta.get("details", "")).lower()
     target_img = str(meta.get("target_image", "")).lower()
     target_base = target_img.rsplit("\\", 1)[-1]
     granted = str(meta.get("granted_access", "")).strip().lower()
@@ -1482,6 +1507,15 @@ def _classify_real_event_raw(event: Mapping[str, Any]) -> str | None:
     method = str(net.get("http_method", "")).upper()
     title = str(finding.get("title", "")).lower()
 
+    is_user_session_proc = proc_base in _BENIGN_USER_SESSION_PROCS
+    has_artifact = has_attack_artifact(event)
+    clean_user_session = (
+        is_user_session_proc
+        and not has_artifact
+        and not any(tok in cmd or tok in proc_name for tok in _SUSP_CMD_TOKENS)
+        and not any(tok in proc_name for tok in _SUSP_PROC_NAMES)
+    )
+
     if raw_src == "sysmon":
         if ev_code == "1":
             if any(tok in cmd or tok in proc_name for tok in _SUSP_CMD_TOKENS):
@@ -1490,25 +1524,56 @@ def _classify_real_event_raw(event: Mapping[str, Any]) -> str | None:
                 proc_base in {"powershell.exe", "cmd.exe", "rundll32.exe", "regsvr32.exe", "wmic.exe", "net.exe", "reg.exe"}
             ):
                 return "high_priority_alert"
-            if proc_base in {"conhost.exe", "svchost.exe", "sppsvc.exe", "trustedinstaller.exe", "tiworker.exe", "searchprotocolhost.exe", "wmiprvse.exe", "dllhost.exe", "taskhostw.exe", "sihost.exe", "runtimebroker.exe", "audiodg.exe", "smartscreen.exe", "backgroundtaskhost.exe"} and not any(
-                tok in cmd for tok in ("-enc", "http://", "https://", "bypass", "hidden", "download")
+            benign_e1_procs = {
+                "conhost.exe", "svchost.exe", "sppsvc.exe", "trustedinstaller.exe",
+                "tiworker.exe", "searchprotocolhost.exe", "wmiprvse.exe", "dllhost.exe",
+                "taskhostw.exe", "sihost.exe", "runtimebroker.exe", "audiodg.exe",
+                "smartscreen.exe", "backgroundtaskhost.exe",
+            } | _BENIGN_USER_SESSION_PROCS
+            if (
+                proc_base in benign_e1_procs
+                and not has_artifact
+                and not any(tok in parent_name for tok in ("powershell", "cmd.exe", "wscript", "cscript", "mshta"))
+                and not any(tok in cmd for tok in ("-enc", "http://", "https://", "bypass", "hidden", "download"))
             ):
                 return "routine_benign"
             return None
         if ev_code == "3":
             if dst_port in _SUSP_NET_PORTS and (
-                any(tok in proc_name for tok in _SUSP_PROC_NAMES) or "\\users\\" in proc_name or "\\temp\\" in proc_name
+                any(tok in proc_name for tok in _SUSP_PROC_NAMES)
+                or has_artifact
+                or (("\\users\\" in proc_name or "\\temp\\" in proc_name) and not is_user_session_proc)
             ):
                 return "high_priority_alert"
-            if dst_port in _BENIGN_NET_PORTS or (
-                dst_port in {80, 443} and proc_base in {"svchost.exe", "msedge.exe", "chrome.exe", "smartscreen.exe", "mpcmdrun.exe", "wmiprvse.exe", "backgroundtaskhost.exe"}
+            benign_e3_procs = {
+                "svchost.exe", "msedge.exe", "chrome.exe", "smartscreen.exe",
+                "mpcmdrun.exe", "wmiprvse.exe", "backgroundtaskhost.exe",
+            } | _BENIGN_USER_SESSION_PROCS
+            if (
+                (dst_port in _BENIGN_NET_PORTS or (dst_port in {80, 443} and proc_base in benign_e3_procs))
+                and not has_artifact
+                and not any(tok in proc_name for tok in _SUSP_PROC_NAMES)
             ):
                 return "routine_benign"
             return None
         if ev_code == "7":
             signed = str(meta.get("signed", "")).lower()
+            is_signed_user_session_mod = (
+                clean_user_session and signed == "true" and "\\temp\\" not in fpath
+            )
             if (
-                ("\\temp\\" in fpath or "\\users\\public\\" in fpath or "\\appdata\\" in fpath or "\\programdata\\" in fpath or fpath.endswith((".sct", ".xll")))
+                (
+                    (
+                        "\\temp\\" in fpath
+                        or "\\users\\public\\" in fpath
+                        or any(tok in fpath for tok in _SUSP_FILE_MARKERS)
+                        or fpath.endswith((".sct", ".xll"))
+                    )
+                    or (
+                        ("\\appdata\\" in fpath or "\\programdata\\" in fpath)
+                        and not is_signed_user_session_mod
+                    )
+                )
                 and not fpath.endswith(".mui")
             ) or (
                 any(d in fpath for d in ("comsvcs.dll", "dbghelp.dll", "dbgcore.dll", "vaultcli.dll", "samlib.dll", "samsrv.dll", "cryptdll.dll", "system.management.automation"))
@@ -1516,6 +1581,13 @@ def _classify_real_event_raw(event: Mapping[str, Any]) -> str | None:
             ):
                 return "high_priority_alert"
             if signed == "true" and fpath.startswith("c:\\windows\\system32\\") and proc_base in _BENIGN_SYSTEM_PROCS:
+                return "routine_benign"
+            if (
+                is_signed_user_session_mod
+                and ("\\users\\" in fpath or "\\appdata\\" in fpath or "\\users\\" in proc_name or "\\appdata\\" in proc_name)
+                and "\\users\\public\\" not in fpath
+                and not any(tok in fpath for tok in _SUSP_FILE_MARKERS)
+            ):
                 return "routine_benign"
             return None
         if ev_code == "8":
@@ -1528,11 +1600,21 @@ def _classify_real_event_raw(event: Mapping[str, Any]) -> str | None:
             ):
                 return "high_priority_alert"
             if (
-                ("\\users\\" in proc_name or "\\temp\\" in proc_name or "\\public\\" in proc_name or proc_base in {"powershell.exe", "rundll32.exe", "regsvr32.exe", "mshta.exe", "taskmgr.exe", "procdump.exe", "dumpert.exe"})
+                (
+                    ("\\users\\" in proc_name and not (clean_user_session and target_base != "lsass.exe"))
+                    or "\\temp\\" in proc_name
+                    or "\\public\\" in proc_name
+                    or proc_base in {"powershell.exe", "rundll32.exe", "regsvr32.exe", "mshta.exe", "taskmgr.exe", "procdump.exe", "dumpert.exe"}
+                )
                 and target_base in {"lsass.exe", "winlogon.exe", "csrss.exe", "services.exe"}
             ):
                 return "high_priority_alert"
-            if target_base != "lsass.exe" and proc_base in _BENIGN_SYSTEM_PROCS and target_base in _BENIGN_SYSTEM_PROCS:
+            if (
+                target_base != "lsass.exe"
+                and proc_base in _BENIGN_TRUSTED_PROCS
+                and target_base in _BENIGN_TRUSTED_PROCS
+                and not has_artifact
+            ):
                 return "routine_benign"
             return None
         if ev_code in {"11", "15"}:
@@ -1543,13 +1625,50 @@ def _classify_real_event_raw(event: Mapping[str, Any]) -> str | None:
                 return "high_priority_alert"
             if proc_base in {"svchost.exe", "tiworker.exe", "trustedinstaller.exe", "msmpeng.exe", "searchindexer.exe", "sppsvc.exe"} and fpath.startswith("c:\\windows\\") and not any(tok in fpath for tok in _SUSP_FILE_MARKERS):
                 return "routine_benign"
+            if (
+                ev_code == "11"
+                and clean_user_session
+                and ("\\users\\" in fpath or "\\appdata\\" in fpath)
+                and "\\users\\public\\" not in fpath
+                and not any(tok in fpath for tok in _SUSP_FILE_MARKERS)
+                and not fpath.endswith(_BENIGN_USER_FILE_DENY_EXTS)
+            ):
+                return "routine_benign"
             return None
         if ev_code in {"12", "13", "14"}:
             if any(tok in fpath for tok in _SUSP_REG_SUBSTRINGS) or bool(
                 _SUSP_RUN_KEY_RE.search(fpath)
             ):
                 return "high_priority_alert"
-            if any(tok in fpath for tok in _BENIGN_REG_SUBSTRINGS) and proc_base in _BENIGN_SYSTEM_PROCS:
+            if any(tok in fpath for tok in _BENIGN_REG_SUBSTRINGS) and proc_base in _BENIGN_TRUSTED_PROCS and not has_artifact:
+                return "routine_benign"
+            if (
+                ev_code in {"12", "13"}
+                and clean_user_session
+                and (
+                    "\\users\\" in proc_name
+                    or "\\appdata\\" in proc_name
+                    or "\\users\\" in fpath
+                    or "\\appdata\\" in fpath
+                    or "\\users\\" in details
+                    or "\\appdata\\" in details
+                )
+                and (
+                    fpath.startswith(
+                        (
+                            "hku\\",
+                            "hkcu\\",
+                            "hklm\\software\\microsoft\\",
+                            "hklm\\system\\currentcontrolset\\control\\",
+                            "\\registry\\user\\",
+                        )
+                    )
+                    or "\\users\\" in fpath
+                    or "\\appdata\\" in fpath
+                )
+                and not any(tok in details for tok in _SUSP_CMD_TOKENS)
+                and not any(tok in details for tok in _SUSP_FILE_MARKERS)
+            ):
                 return "routine_benign"
             return None
         if ev_code == "22":
@@ -2105,14 +2224,29 @@ def _sample_replay_rows(
     return out
 
 
+def _event_code_stratum_key(event: Mapping[str, Any]) -> str:
+    """Return canonical source:event_code stratum key for balanced sampling."""
+    meta = event.get("metadata") if isinstance(event.get("metadata"), Mapping) else {}
+    src = str(event.get("raw_source", "")).strip().lower() or "unknown"
+    code = (
+        meta.get("event_code")
+        or meta.get("event_type")
+        or meta.get("log_type")
+        or event.get("class_uid")
+        or "none"
+    )
+    return f"{src}:{str(code).strip().lower()}"
+
+
 def _select_balanced_from_groups(
     groups: Mapping[str, Mapping[str, list[tuple[PublicCapture, dict[str, Any]]]]],
     group_ids: Sequence[str],
     *,
     per_class_limit: int | None,
     seed: int,
+    min_per_class: int = 1,
 ) -> list[tuple[str, PublicCapture, dict[str, Any], str]]:
-    """Round-robin pick balanced (high, benign) events across assigned capture groups."""
+    """Round-robin pick hostile/benign events balanced per event_code across groups."""
     rng = random.Random(seed)
     by_label: dict[str, list[tuple[str, PublicCapture, dict[str, Any], str]]] = {
         "high_priority_alert": [],
@@ -2136,9 +2270,64 @@ def _select_balanced_from_groups(
             else:
                 cursor = idx + 1
 
-    avail = min(len(by_label["high_priority_alert"]), len(by_label["routine_benign"]))
+    hi_by_ec: dict[str, list[tuple[str, PublicCapture, dict[str, Any], str]]] = defaultdict(list)
+    be_by_ec: dict[str, list[tuple[str, PublicCapture, dict[str, Any], str]]] = defaultdict(list)
+    for item in by_label["high_priority_alert"]:
+        hi_by_ec[_event_code_stratum_key(item[2])].append(item)
+    for item in by_label["routine_benign"]:
+        be_by_ec[_event_code_stratum_key(item[2])].append(item)
+
+    pair_buckets: list[
+        list[
+            tuple[
+                tuple[str, PublicCapture, dict[str, Any], str],
+                tuple[str, PublicCapture, dict[str, Any], str],
+            ]
+        ]
+    ] = []
+    unmatched_hi: list[tuple[str, PublicCapture, dict[str, Any], str]] = []
+    unmatched_be: list[tuple[str, PublicCapture, dict[str, Any], str]] = []
+    for ec in sorted(set(hi_by_ec) | set(be_by_ec)):
+        hi_items = hi_by_ec[ec]
+        be_items = be_by_ec[ec]
+        n_match = min(len(hi_items), len(be_items))
+        if n_match > 0:
+            pair_buckets.append(
+                [(hi_items[i], be_items[i]) for i in range(n_match - 1, -1, -1)]
+            )
+        if len(hi_items) > n_match:
+            unmatched_hi.extend(hi_items[n_match:])
+        if len(be_items) > n_match:
+            unmatched_be.extend(be_items[n_match:])
+
+    rng.shuffle(pair_buckets)
+    selected_hi: list[tuple[str, PublicCapture, dict[str, Any], str]] = []
+    selected_be: list[tuple[str, PublicCapture, dict[str, Any], str]] = []
+    cursor = 0
+    while pair_buckets:
+        idx = cursor % len(pair_buckets)
+        bucket = pair_buckets[idx]
+        h_item, b_item = bucket.pop()
+        selected_hi.append(h_item)
+        selected_be.append(b_item)
+        if not bucket:
+            pair_buckets.pop(idx)
+        else:
+            cursor = idx + 1
+
+    required = max(0, min_per_class)
+    if per_class_limit is not None:
+        required = min(required, per_class_limit)
+    if len(selected_hi) < required and unmatched_hi and unmatched_be:
+        rng.shuffle(unmatched_hi)
+        rng.shuffle(unmatched_be)
+        need = min(required - len(selected_hi), len(unmatched_hi), len(unmatched_be))
+        selected_hi.extend(unmatched_hi[:need])
+        selected_be.extend(unmatched_be[:need])
+
+    avail = min(len(selected_hi), len(selected_be))
     take = avail if per_class_limit is None else min(avail, per_class_limit)
-    return [*by_label["high_priority_alert"][:take], *by_label["routine_benign"][:take]]
+    return [*selected_hi[:take], *selected_be[:take]]
 
 
 def _assign_groups_disjoint(
@@ -2410,7 +2599,11 @@ def build_m14_dataset_from_captures(
         seed=seed_int,
     )
     gold_sel = _select_balanced_from_groups(
-        group_pools, gold_g, per_class_limit=gold_target // 2, seed=seed_int + 1
+        group_pools,
+        gold_g,
+        per_class_limit=gold_target // 2,
+        seed=seed_int + 1,
+        min_per_class=(min_gold_locked_test + 1) // 2,
     )
     gold_tpl_hashes = {masked_template_hash(ev) for _, _, ev, _ in gold_sel}
 
@@ -3131,6 +3324,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--m13-train-path", type=Path, default=DEFAULT_M13_TRAIN_PATH)
     parser.add_argument("--m13-val-path", type=Path, default=DEFAULT_M13_VAL_PATH)
     parser.add_argument("--m11-train-path", type=Path, default=DEFAULT_M11_TRAIN_PATH)
@@ -3178,7 +3372,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         return 0
 
-    cache_dir = Path(args.output_dir) / "raw_cache"
+    cache_dir = (
+        Path(args.cache_dir)
+        if args.cache_dir is not None
+        else Path(args.output_dir) / "raw_cache"
+    )
     capture_records: list[tuple[PublicCapture, list[Any]]] = []
     fetch_errors: list[dict[str, str]] = []
     for cap in M14_PUBLIC_CAPTURES:
