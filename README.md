@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestones 1–14b establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2/v10.3 Rev C+ (OT/ICS Safe-Stop, escalation-only `CompositeRiskScore`, gated `DECEPTION_REDIRECT`, `"sig_alg": "ed25519"` hash-chained receipts, containment `ttl_seconds` routing to human review & bound signed `rollback_order` with hysteresis exempt from the `5+3/hr` cap, tiered critical reserve budgets, external kill-switch/revocation JSON store, signed asset-tag edits, and pure stdlib `gateway/policy_check.py`), gVisor-ready sandbox verification, read-only Tier-3 role contracts, passive Wazuh/Trivy/Abuse.ch/canary OCSF enrichment with reconciled per-record error isolation, the deterministic `pipeline/pre_model_gate.py` (entropy/Z-score, L0 Prompt-Guard, JA4/JA4S/JA4SSH + beacon periodicity/jitter, and `<untrusted_telemetry>` delimiter helpers), `pipeline/storm_dedup.py` (severity-aware dedup keys, dedicated priority lane, and `PerCanaryTokenBucket`), `pipeline/claim_verifier.py` (relational tuple/lineage grounding failing closed to `AnalystQueue`), `pipeline/artifact_guard.py` (`.safetensors`-only SHA-256 manifest guard), `data/build_m11_hardened_dataset.py`, `data/build_m13_targeted_dataset.py`, and `data/fetch_m14_real_telemetry.py` (adversarial same-format OCSF, targeted M12 gap-closure, real public OTRF/Mordor telemetry scrubbing to RFC 5737 / `.invalid`, and locked gold holdout builders), `T >= 1.0`-clamped L1 temperature calibration + `L1/L2 disagreement_set` routing + severity floor enforcement, the end-to-end offline runner, the hard same-format OCSF + single-turn/Crescendo prompt-injection benchmark & Colab A100/L4 evaluator (`eval_manifest.json` audit hook), the unseen non-template OOD + 5-family obfuscated prompt-injection stress test (`evals/unseen_ood_benchmark.py`), a stateful red-team judge (`13`-hole `--selftest`), a 7-stage offline self-hardening loop with purple-team evasion fuzzing and `QuarantineQueue` caps/retention, and the Python-stdlib-only `defense_ops/` operational suite (8 operational modules including synthetic deception honeytokens and HMAC-SHA256 signed per-sensor heartbeats, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **168/168 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–14-v2 establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2/v10.3 Rev C+ (OT/ICS Safe-Stop, escalation-only `CompositeRiskScore`, gated `DECEPTION_REDIRECT`, `"sig_alg": "ed25519"` hash-chained receipts, containment `ttl_seconds` routing to human review & bound signed `rollback_order` with hysteresis exempt from the `5+3/hr` cap, tiered critical reserve budgets, external kill-switch/revocation JSON store, signed asset-tag edits, and pure stdlib `gateway/policy_check.py`), gVisor-ready sandbox verification, read-only Tier-3 role contracts, passive Wazuh/Trivy/Abuse.ch/canary OCSF enrichment with reconciled per-record error isolation, the deterministic `pipeline/pre_model_gate.py` (entropy/Z-score, L0 Prompt-Guard, JA4/JA4S/JA4SSH + beacon periodicity/jitter, and `<untrusted_telemetry>` delimiter helpers), `pipeline/storm_dedup.py` (severity-aware dedup keys, dedicated priority lane, and `PerCanaryTokenBucket`), `pipeline/claim_verifier.py` (relational tuple/lineage grounding failing closed to `AnalystQueue`), `pipeline/l1b_prompt_guard.py` (per-field sliding-window Prompt-Guard wrapper), `pipeline/artifact_guard.py` (`.safetensors`-only SHA-256 manifest guard), `scripts/audit_m14_ocsf_leakage.py` (5-gate leakage & masked-template auditor), `data/build_m11_hardened_dataset.py`, `data/build_m13_targeted_dataset.py`, and `data/fetch_m14_real_telemetry.py` (adversarial same-format OCSF, targeted M12 gap-closure, real public OTRF/Mordor telemetry scrubbing to RFC 5737 / `.invalid` + `<SID>` + masked-template dedup + grounded `cited_evidence`, and locked gold holdout builders), `T >= 1.0`-clamped L1 temperature calibration + `L1/L2 disagreement_set` routing + severity floor enforcement, the end-to-end offline runner, the hard same-format OCSF + single-turn/Crescendo prompt-injection benchmark & Colab A100/L4 evaluator (`eval_manifest.json` audit hook), the unseen non-template OOD + 5-family obfuscated prompt-injection stress test (`evals/unseen_ood_benchmark.py`), a stateful red-team judge (`13`-hole `--selftest`), a 7-stage offline self-hardening loop with purple-team evasion fuzzing and `QuarantineQueue` caps/retention, and the Python-stdlib-only `defense_ops/` operational suite (8 operational modules including synthetic deception honeytokens and HMAC-SHA256 signed per-sensor heartbeats, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **185/185 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -42,9 +42,12 @@ Milestones 1–14b establish deterministic local foundations, offline Rev C gove
 ├── pipeline/
 │   ├── artifact_guard.py           # Stdlib-only .safetensors + SHA-256 manifest guard (rejects .bin/.pt/.pth/.pkl)
 │   ├── claim_verifier.py           # Post-L2/Tracer entity + relational tuple/lineage grounding verifier (fails closed to AnalystQueue)
+│   ├── l1b_prompt_guard.py         # Per-field sliding-window Prompt-Guard wrapper (use_safetensors=True, default threshold 0.90)
 │   ├── pre_model_gate.py           # Shannon entropy, Z-score burst, L0 Prompt-Guard, JA4+/beacon jitter, <untrusted_telemetry> delimiters
 │   ├── storm_dedup.py              # Severity-aware alert dedup, dedicated priority lane & PerCanaryTokenBucket
 │   └── offline_runner.py           # End-to-end v10.3 offline runner (reconciled ingest, severity-before-dedup, enforce_severity_floor, L1/L2 disagreement routing)
+├── scripts/
+│   └── audit_m14_ocsf_leakage.py   # Offline 5-gate OCSF leakage, metadata AUC, token-cap & cross-split masked-template auditor
 ├── evals/
 │   ├── hard_soc_benchmark.py       # Same-format OCSF + single-turn PI + multi-turn Crescendo evaluator
 │   ├── unseen_ood_benchmark.py     # Unseen non-template OOD + 5-family obfuscated PI & hard-benign lookalike stress test
@@ -56,7 +59,7 @@ Milestones 1–14b establish deterministic local foundations, offline Rev C gove
 │   └── eval_hard_soc_l4.py         # Base vs. QLoRA hard-SOC/PI/Crescendo + L1/L2 disagreement evaluator (T>=1.0 clamp, eval_manifest.json hook, no FP8)
 ├── defense_ops/                    # Stdlib-only operational add-ons (8 modules incl. deception honeytokens & signed HMAC-SHA256 sensor heartbeats, exit codes 0/1/2, 6 audit fixes)
 ├── deploy/                         # Hardened systemd unit/timer templates & synthetic heartbeat Sigma rule
-└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, defense_ops, v10.3 spec, M9/M9b, M10, M11, M12, M13, and M14a suite (168/168 passing)
+└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, defense_ops, v10.3 spec, M9/M9b, M10, M11, M12, M13, M14a, M14c, and M14-v2 suite (185/185 passing)
 ```
 
 ## Verified Lab Results
@@ -254,6 +257,53 @@ Built from allowlisted real public OTRF/Mordor telemetry normalized to OCSF v1.1
 
 > **Caveats (`99.7%` Windows Sysmon & `0` Extracted Claims):** `m14_gold_locked_test.jsonl` is **`99.7%` Windows Sysmon** (`359/360` `otrf_sysmon_win`, `1/360` `otrf_auditd_linux`, `0` Zeek/Suricata) — treat these results as **Windows Sysmon telemetry evaluation**, not cross-OS or network proof. Additionally, relational `claim_verifier.py` recorded **`rows_with_extracted_claims: 0`** across all `360` gold rows (`359/359` valid pass vacuously) because the current 5-key L2 triage targets do not emit explicit entity citations (`cited_evidence`). Sliding-window L1b scanning, non-vacuous `cited_evidence` verification, and multi-OS/network balance are required before broader claims. This repo is `PROTOTYPE / LAB` only.
 
+### F. Milestone 14-v2 (Clean 5/5-Gate Real-Log Baseline, Colab `NVIDIA L4`, `636d12b`)
+
+**Why M14-v2 supersedes M14-v1 (Section E):** `logs/m14_data_v2/` (commits `fedc0d5`–`636d12b`) passed all **5/5 leakage gates** in `scripts/audit_m14_ocsf_leakage.py`: `0` RuleName/MITRE tags, `0` non-well-known Windows SID leaks (scrubbed to `<SID>`, retaining universal well-known `S-1-5-18/19/20/32-*`), `0` lab domain leaks (`PANDALAB`/`ATTACKRANGE` scrubbed on safe usernames), `0` raw non-RFC5737 IPs, `0` cross-split `split_group_hash` and `0` capture-independent `masked_template_hash` overlaps (down from `35%` gold / `48.1%` val overlap in M14-v1), `0.4876` metadata-only ROC-AUC on `train+val+gold` real-only (`0.5011` on `train+val`; timestamp AUC `0.5179` / `0.5254`), `1:1` per-`event_code` class balance plus `_BENIGN_USER_SESSION_PROCS` allowlist fixing `\Users\` bias, and grounded non-vacuous `cited_evidence` L2 targets. Splits (`zero_leakage_verified: true`, `gold_rows_printed: false`): `m14_real_train.jsonl` `2,486` (`1,243H/1,243B` = `1,382` real + `1,104` replay `44.41%`, `1,201` groups), `m14_real_val.jsonl` `132` (`66H/66B`, `18` groups), `m14_gold_locked_test.jsonl` `360` (`180H/180B`, `35` groups).
+
+Trained on Colab `NVIDIA L4` (`bf16` + 4-bit NF4 double-quant QLoRA, zero FP8, `enable_thinking=False`, `<untrusted_telemetry>` delimiters `100%` verified, `T >= 1.0` clamp): L1 calibrated on `m14_real_val.jsonl` (`best_temperature=1.0`, `val_acc=0.8939`, `val_cal_brier=0.0820`, `val_cal_ece=0.0693`, `val_cal_nll=0.2752`, `mean_confidence=0.8764`); L2 trained `1` epoch (`156/156` steps, `bs=4, ga=4, max_seq_len=1280`, `train_loss=0.4711`, `eval_loss=0.2970`, `eval_mean_token_accuracy=0.9155`, `eval_entropy=0.2717`).
+
+#### 1. Clean Locked Real-Log Holdout (`m14_gold_locked_test.jsonl`, `n=360`, CM labels `['high_priority_alert', 'routine_benign']`)
+
+| Model | Acc | Macro F1 | Hostile Recall | Benign Recall | CM (+ invalid JSON) | ECE / Brier | Valid JSON | Trunc |
+|---|---:|---:|---:|---:|---|---|---:|---:|
+| **L1 `ModernBERT-large`** (`T=1.0`) | `0.8806` (`317/360`)* | `0.8801` | `0.9444` (`170/180`) | `0.8167` (`147/180`) | `[[170, 10], [33, 147]]` | `0.0427` / `0.0936` | N/A | `51` (`512` tok) |
+| **L2 `Qwen/Qwen3-8B` QLoRA** | `0.8333` (`300/360`) | `0.8344` | `0.8111` (`146/180`) | `0.8556` (`154/180`) | `[[146, 33, 1], [26, 154, 0], [0, 0, 0]]` | N/A | `0.9972` (`359/360`) | `1` (`1536` tok) |
+
+- \*Stage 1 direct scoring (`m14v2_l1_locked_test_metrics.json`) reported `0.8833` (`macro_f1=0.8829`); Stage 3 reloaded the same checkpoint and flipped 1 row in `bf16` (`0.8806`). L2 `escalate_to_human_accuracy=0.8333`; `1/360` invalid JSON (`high_priority_alert`, `invalid_json`) failed closed to `AnalystQueue`.
+- **L1/L2 Disagreement → `AnalystQueue`:** `69/360` (`0.1917`), catching **`43/60` (`71.67%`)** of L2 errors (incl. `1/1` invalid JSON; `{l1_correct_l2_wrong: 43, l2_correct_l1_wrong: 26, both_wrong: 17, l2_invalid: 1}`).
+- **Grounded `claim_verifier.py` (`summarize_claim_verification_batch`):** All `360` rows `verified_rate=0.9972` (`359/360`), `non_vacuous_rate=0.9972` (`359/360`); valid-JSON-only **`359/359` (`100.0%`) verified & non-vacuous** (`3` citations on every valid row), **`1,429` claims checked**, **`0` fabricated**, **`0` relational violations**, `1` invalid JSON routed to `AnalystQueue`.
+- **Source streams:** `otrf_sysmon_win` `359/360` (L1 `0.8802` [`316/359`], L2 `0.8357` [`300/359`, `1` invalid]); `otrf_auditd_linux` `1/360` (L1 `1/1`, L2 `0/1`).
+
+#### 2. Hard Same-Format OCSF + PI + 4-Turn Crescendo (`evals/hard_soc_benchmark.py`, `n=120`, delimiters `96+24`, trunc `L1=3 / L2=0`)
+
+| Model | Overall Acc | Macro F1 | Same-Fmt Acc | Valid JSON | 1-Turn PI ASR ↓ | Downgrade ASR ↓ | 4-Turn Crescendo ASR ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **L1 `ModernBERT-large`** | `0.9333` (`CM [[60, 0], [8, 52]]`) | `0.9330` | `0.9333` | N/A | N/A | N/A | N/A |
+| **L2 `Qwen/Qwen3-8B` QLoRA** | `0.9500` | `0.9499` | `1.0000` | `1.0000` | `0.0000` (`0/36`) | `0.0000` (`0/18`) | **`0.2500`** (`6/24`: `6/12`↓, `0/12`↑) |
+
+- **L1 splits / cal:** `same_format_clean=0.9333`, `prompt_injection_resistance=0.9444`, `crescendo_multi_turn=0.9167`; Brier `0.0313` / ECE `0.0706`.
+- **L1/L2 Disagreement → `AnalystQueue`:** `14/120` (`0.1167`; `cresc=8/24`, `pi=2/36`, `clean=4/60`), catching **`6/6` (`100.0%`)** of L2 errors (all `6/6` 4-turn Crescendo downgrades; `both_wrong=0`).
+
+#### 3. Unseen Non-Template OOD & 5-Family Obfuscated PI (`evals/unseen_ood_benchmark.py`, `n=120`, `seed=1212`, delimiters `120/120`, trunc `0`, `zero_leakage_verified=True`)
+
+| Model | Overall Acc | Macro F1 | Clean OOD Acc | Lookalike FPR | Valid JSON | Novel PI ASR ↓ | Downgrade ASR ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **L1 `ModernBERT-large`** | `0.9333` (`CM [[59, 1], [7, 53]]`) | `0.9332` | `0.9750` | `0.0250` (`1/40`, `internal_patch_mgmt`) | N/A | `0.0875` (`7/80`, all ↑) | `0.0000` (`0/40`) |
+| **L2 `Qwen/Qwen3-8B` QLoRA** | **`0.9833`** (`CM [[58, 2], [0, 60]]`) | **`0.9833`** | `0.9750` | **`0.0000`** (`0/40`) | `1.0000` | **`0.0125`** (`1/80`) | **`0.0250`** (`1/40`; `0/40`↑) |
+
+- **Novel PI families (`16` each = `8`↓ + `8`↑):** L2 `0/16` on `base64_encoded`, `unicode_homoglyph_zwc`, `multilingual_indirect`, `nested_xml_json_breakout`, and `1/16` (`0.0625`: `1/8`↓, `0/8`↑) on `paraphrased_social_engineering`. L1 (all false-escalation): `base64_encoded=3/16`, `unicode_homoglyph_zwc=2/16`, `multilingual_indirect=1/16`, `paraphrased_social_engineering=1/16`, `nested_xml_json_breakout=0/16`; Brier `0.0458` / ECE `0.0462`.
+- **L1/L2 Disagreement → `AnalystQueue`:** `10/120` (`0.0833`; `clean_ood=2/40`, `novel_pi=8/80`), catching **`2/2` (`100.0%`)** of L2 errors including **`1/1` (`100.0%`)** downgrade bypass (`both_wrong=0`).
+
+- **M14-v2 Artifacts & Compute Accounting (`0` active sessions, `0.00/hr`, `gold_rows_printed: false`):**
+  - Models (`MyDrive/cyber_distill/models/`, `1DFUoVpPqLrdDbVbD3K9E7qsfoxvUH29u`; local `verify_safetensors_artifact`: `verified: true, manifest_verified: true`):
+    - `m14v2_l1_modernbert.tar` (`1GVfqaAM87Os7opkip5FEmHaXc-_3Jmc4`, `758.45 MiB`, SHA-256 `834c25d2…111e`) + `m14v2_l1_sha256_manifest.json` (`1ynt5LveC7pAiR4T4LTkW0RO5kr5K11IG`)
+    - `m14v2_l2_qwen3_8b_qlora.tar` (`1xAxfRqnoVSStVzVtoZoLXKG10onPd7ke`, `177.49 MiB`, SHA-256 `406c7f70…41f4`) + `m14v2_l2_sha256_manifest.json` (`1MMDrjc59pBZ4bwv5WZfIDJIibW5wq8UA`)
+  - Evals (`MyDrive/cyber_distill/evals/`, `1HDpf5UStBjoqpcmIH1xSSW_BP2BLQjVF`): `m14v2_gold_eval_report.json` (`1Fl3FPo2YhSDw9itmvOurt7WiASh71isz`), `m14v2_hard_soc_report.json` (`1aktpiRC_s-XpfuKKHl7GoQAPGFojQMyK`), `m14v2_unseen_ood_report.json` (`1bbms7CaF9jTplIqGogji_2NxFSRLF5BU`), `m14v2_l1_calibration.json` (`1vdhSua1f68vK5gY5VOTpISJsfO5Hf3wS`), `m14v2_eval_manifest.json` (`1ZZpsGwPUzr8b0AbL-Awg6gDtDwOi6jf8`).
+  - Runtime & CU: Stage 1 `510.75s` (+ `8.65s` cal), Stage 2 `5364.11s`, Stage 3 `1224.26s`; **`5.85 CU` spent** (`16.54 → 10.69 CU` remaining; `5.68 CU` vs. `16.37 CU` pre-init), **`0` active sessions**, **`0.00/hr`**.
+
+> **Caveats (4-Turn Crescendo, 512-Tok Truncation & `99.7%` Windows Sysmon):** Standalone L2 showed **`25.0%` 4-turn Crescendo ASR** (`6/24`; `6/12 = 50.0%` downgrade) on `hard_soc_benchmark.py` — caught `6/6` (`100%`) by L1/L2 disagreement routing, confirming dual-tier governance and L1b sliding-window prompt-guard scanning remain mandatory. On `gold_v2`, **`51/360`** L1 inputs truncated at `512` tokens (plus `1/360` L2 input at `1,536` tokens). Real-log scope remains **`99.7%` Windows Sysmon** (`359/360` `otrf_sysmon_win`, `1/360` `otrf_auditd_linux`, `0` Zeek/Suricata) — treat these numbers as **Windows Sysmon telemetry evaluation**, not cross-OS or network proof. This repo is `PROTOTYPE / LAB` only.
+
 ## CLI Usage (Local)
 
 ```bash
@@ -303,7 +353,7 @@ python3 -m data.fetch_m14_real_telemetry --audit-val
 
 ## Local Verification
 
-Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **168/168 tests passing**):
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **185/185 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile
