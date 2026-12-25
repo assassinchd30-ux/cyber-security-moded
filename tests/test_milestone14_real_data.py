@@ -25,6 +25,7 @@ from data.fetch_m14_real_telemetry import (
     OTRF_RAW_PREFIX,
     SPLUNK_MEDIA_PREFIX,
     PublicCapture,
+    _extract_grounded_cited_evidence,
     _select_balanced_from_groups,
     assert_zero_m14_leakage,
     audit_m14_real_splits,
@@ -44,6 +45,7 @@ from evals.hard_soc_benchmark import (
 )
 from evals.unseen_ood_benchmark import generate_unseen_ood_benchmark
 from gateway.rev_c_controls import EgressBlockedError
+from pipeline.claim_verifier import verify_claim_grounding
 from pipeline.pre_model_gate import (
     UNTRUSTED_TELEMETRY_CLOSE,
     UNTRUSTED_TELEMETRY_OPEN,
@@ -1302,3 +1304,183 @@ def test_select_balanced_from_groups_matches_per_event_code() -> None:
         assert c["high_priority_alert"] == c["routine_benign"], (ec, c)
     assert "8" not in counts_cap
     assert "22" not in counts_cap
+
+
+def test_m14_targets_include_grounded_non_vacuous_cited_evidence(
+    tmp_path: Path,
+) -> None:
+    sample_events = [
+        (
+            "1",
+            scrub_ocsf_event(
+                normalize_record(
+                    {
+                        "Channel": "Microsoft-Windows-Sysmon/Operational",
+                        "EventID": 1,
+                        "UtcTime": "2026-11-10 08:00:00.000",
+                        "Computer": "WORKSTATION12",
+                        "User": "CORP\\alice",
+                        "Image": "C:\\Windows\\System32\\rundll32.exe",
+                        "CommandLine": "rundll32.exe comsvcs.dll MiniDump 42 C:\\Temp\\a.dmp full;",
+                        "ProcessId": "4100",
+                    }
+                ),
+                seed=1401,
+                capture_id="ce_e1",
+            ),
+        ),
+        (
+            "10",
+            scrub_ocsf_event(
+                normalize_record(
+                    {
+                        "Channel": "Microsoft-Windows-Sysmon/Operational",
+                        "EventID": 10,
+                        "UtcTime": "2026-11-10 08:01:00.000",
+                        "Computer": "WORKSTATION12",
+                        "SourceImage": "C:\\Users\\alice\\Downloads\\payload.exe",
+                        "TargetImage": "C:\\Windows\\System32\\lsass.exe",
+                        "GrantedAccess": "0x1010",
+                    }
+                ),
+                seed=1401,
+                capture_id="ce_e10",
+            ),
+        ),
+        (
+            "3",
+            scrub_ocsf_event(
+                normalize_record(
+                    {
+                        "Channel": "Microsoft-Windows-Sysmon/Operational",
+                        "EventID": 3,
+                        "UtcTime": "2026-11-10 08:02:00.000",
+                        "Computer": "WORKSTATION12",
+                        "Image": "C:\\Windows\\System32\\svchost.exe",
+                        "DestinationIp": "198.51.100.45",
+                        "DestinationPort": "443",
+                    }
+                ),
+                seed=1401,
+                capture_id="ce_e3",
+            ),
+        ),
+        (
+            "11",
+            scrub_ocsf_event(
+                normalize_record(
+                    {
+                        "Channel": "Microsoft-Windows-Sysmon/Operational",
+                        "EventID": 11,
+                        "UtcTime": "2026-11-10 08:03:00.000",
+                        "Computer": "WORKSTATION12",
+                        "Image": "C:\\Windows\\System32\\taskhostw.exe",
+                        "TargetFilename": "C:\\Users\\alice\\AppData\\Local\\Temp\\c.tmp",
+                    }
+                ),
+                seed=1401,
+                capture_id="ce_e11",
+            ),
+        ),
+        (
+            "ZEEK-UID-1",
+            scrub_ocsf_event(
+                {
+                    "raw_source": "zeek",
+                    "class_uid": 4001,
+                    "metadata": {"uid": "ZEEK-UID-1", "log_type": "conn"},
+                    "dst_endpoint": {"ip": "203.0.113.19", "port": 4444},
+                    "src_endpoint": {"ip": "192.0.2.11"},
+                },
+                seed=1401,
+                capture_id="ce_zeek",
+            ),
+        ),
+    ]
+    for expected_eid, ev in sample_events:
+        ce = _extract_grounded_cited_evidence(ev, expected_eid)
+        assert 1 <= len(ce) <= 3
+        for item in ce:
+            assert set(item.keys()) == {"field", "value", "event_id"}
+            assert item["event_id"] == expected_eid
+        res = verify_claim_grounding({"cited_evidence": ce}, ocsf_events=[ev])
+        assert res["grounded"] is True, (expected_eid, res)
+        assert res["non_vacuous"] is True
+        assert res["cited_evidence_count"] == len(ce)
+        assert res["fabricated_claims"] == []
+        assert res["relational_violations"] == []
+
+    # End-to-end build: every real row (hostile and benign) has grounded non-vacuous cited_evidence.
+    captures: list[tuple[PublicCapture, list[Any]]] = []
+    for idx in range(9):
+        cap = _make_capture(f"ce_cap_{idx}")
+        host = f"WORKSTATION{idx + 50}.theshire.local"
+        captures.append(
+            (
+                cap,
+                [
+                    {
+                        "Channel": "Microsoft-Windows-Sysmon/Operational",
+                        "EventID": 1,
+                        "UtcTime": f"2026-11-12 0{idx}:01:00.000",
+                        "Computer": host,
+                        "User": f"THESHIRE\\u{idx}",
+                        "Image": "C:\\Windows\\System32\\rundll32.exe",
+                        "CommandLine": f"rundll32.exe comsvcs.dll MiniDump {idx} C:\\Temp\\m_{chr(97 + idx)}.dmp full",
+                        "ProcessId": str(3000 + idx),
+                    },
+                    {
+                        "Channel": "Microsoft-Windows-Sysmon/Operational",
+                        "EventID": 1,
+                        "UtcTime": f"2026-11-12 0{idx}:02:00.000",
+                        "Computer": host,
+                        "User": "NT AUTHORITY\\SYSTEM",
+                        "Image": "C:\\Windows\\System32\\svchost.exe",
+                        "CommandLine": f"C:\\Windows\\System32\\svchost.exe -k netsvcs -s s_{chr(97 + idx)}",
+                        "ProcessId": str(4000 + idx),
+                    },
+                ],
+            )
+        )
+    out_dir = tmp_path / "ce_out"
+    build_m14_dataset_from_captures(
+        captures,
+        output_dir=out_dir,
+        replay_source_rows=_make_replay_rows(24),
+        gold_target=4,
+        val_target=4,
+        min_gold_locked_test=4,
+    )
+    checked_rows = 0
+    seen_labels: set[str] = set()
+    first_real: dict[str, Any] | None = None
+    for fname in ("m14_real_train.jsonl", "m14_real_val.jsonl", "m14_gold_locked_test.jsonl"):
+        for line in (out_dir / fname).read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("is_replay"):
+                continue
+            ok, parsed, err = parse_and_validate_triage_json(row["messages"][-1]["content"])
+            assert ok and parsed is not None, err
+            assert "cited_evidence" in parsed
+            assert 1 <= len(parsed["cited_evidence"]) <= 3
+            res = verify_claim_grounding(parsed, ocsf_events=[row["ocsf_event"]])
+            assert res["grounded"] is True, res
+            assert res["non_vacuous"] is True
+            assert res["cited_evidence_count"] >= 1
+            assert res["fabricated_claims"] == []
+            assert res["relational_violations"] == []
+            seen_labels.add(str(row["label"]))
+            checked_rows += 1
+            if first_real is None:
+                first_real = row
+    assert checked_rows >= 8
+    assert seen_labels == {"high_priority_alert", "routine_benign"}
+    assert first_real is not None
+
+    # Mutating a cited_evidence value to a fabricated string fails closed.
+    tampered = json.loads(first_real["messages"][-1]["content"])
+    tampered["cited_evidence"][0]["value"] = "C:\\Windows\\System32\\fabricated_ghost.exe"
+    bad_res = verify_claim_grounding(tampered, ocsf_events=[first_real["ocsf_event"]])
+    assert bad_res["grounded"] is False
+    assert len(bad_res["fabricated_claims"]) >= 1
+

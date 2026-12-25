@@ -197,6 +197,12 @@ _CITED_FIELD_MAP: dict[str, str] = {
     "event_id": "event_id",
     "metadata.uid": "event_id",
     "finding_info.uid": "event_id",
+    "process.name": "ioc",
+    "process.cmd_line": "ioc",
+    "file.path": "ioc",
+    "metadata.target_image": "ioc",
+    "network.http_uri": "ioc",
+    "finding_info.title": "ioc",
 }
 _CLAIM_TYPE_TO_REL_BUCKET: dict[str, str] = {
     "ip": "ips",
@@ -308,6 +314,7 @@ def extract_evidence_inventory(
             _record_entity("event_id", meta.get("uid"))
             _record_entity("event_id", meta.get("flow_id"))
             _record_entity("event_id", meta.get("event_code"))
+            _record_entity("ioc", meta.get("target_image"))
         device = ev.get("device")
         if isinstance(device, Mapping):
             _record_entity("hostname", device.get("hostname"))
@@ -325,6 +332,7 @@ def extract_evidence_inventory(
             _record_entity("pid", proc.get("pid"))
             _record_entity("ppid", proc.get("ppid"))
             _record_entity("ioc", proc.get("name"))
+            _record_entity("ioc", proc.get("cmd_line"))
             parent = proc.get("parent_process")
             if isinstance(parent, Mapping):
                 _record_entity("pid", parent.get("pid"))
@@ -454,6 +462,7 @@ def extract_relational_evidence(
             _add_value(rec["event_ids"], meta.get("uid"))
             _add_value(rec["event_ids"], meta.get("flow_id"))
             _add_value(rec["event_ids"], meta.get("event_code"))
+            _add_ioc(rec, meta.get("target_image"))
         finding = ev.get("finding_info")
         if isinstance(finding, Mapping):
             _add_value(rec["event_ids"], finding.get("uid"))
@@ -506,6 +515,7 @@ def extract_relational_evidence(
             _add_value(rec["pids"], proc.get("pid"))
             _add_value(rec["ppids"], proc.get("ppid"))
             _add_ioc(rec, proc.get("name"))
+            _add_ioc(rec, proc.get("cmd_line"))
             parent = proc.get("parent_process")
             if isinstance(parent, Mapping):
                 _add_value(rec["ppids"], parent.get("pid"))
@@ -782,7 +792,7 @@ def _extract_relational_tuples(
             valid_int = isinstance(val_raw, int) and not isinstance(val_raw, bool)
             if not (valid_str or valid_int):
                 continue
-            val_str = str(val_raw).strip().rstrip(".,;:")
+            val_str = str(val_raw).strip()
             eid_str = eid_raw.strip()
             ctype = _normalize_cited_field(field_raw, val_str)
             bucket = _CLAIM_TYPE_TO_REL_BUCKET.get(ctype, "iocs")
@@ -805,7 +815,9 @@ def _extract_relational_tuples(
                 _add_val_to_bucket(
                     attrs[bucket], norm_ts if norm_ts is not None else val_str
                 )
-            elif bucket in {"hostnames", "users", "domains", "hashes", "cves", "iocs"}:
+            elif bucket == "iocs":
+                attrs["iocs"].add(val_str.rstrip(".").casefold())
+            elif bucket in {"hostnames", "users", "domains", "hashes", "cves"}:
                 _add_val_to_bucket(attrs[bucket], val_str, casefold=True)
             else:
                 _add_val_to_bucket(attrs[bucket], val_str)
