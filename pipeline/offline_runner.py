@@ -53,6 +53,13 @@ from gateway.rev_c_controls import (
     ControlPlaneError,
     QuarantineQueue,
 )
+from pipeline.l1b_prompt_guard import (
+    DEFAULT_L1B_THRESHOLD,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_OVERLAP_TOKENS,
+    L1BPromptGuard,
+    deterministic_stub_pi_scorer,
+)
 from pipeline.pre_model_gate import evaluate_pre_model_gate
 from pipeline.storm_dedup import (
     SEVERITY_ID_TO_NAME,
@@ -714,6 +721,7 @@ class OfflinePipelineRunner:
         layer0_severity_floor: int = 4,
         window_seconds: int = 300,
         default_tenant_id: str = "tenant-lab",
+        l1b_guard: L1BPromptGuard | None = None,
     ) -> None:
         self.gateway = gateway
         self.analyst_queue: AnalystQueue = gateway.analyst_queue
@@ -741,6 +749,22 @@ class OfflinePipelineRunner:
         )
         self.default_tenant_id = validate_ascii_identifier(
             default_tenant_id, "default_tenant_id"
+        )
+        if l1b_guard is not None and not isinstance(l1b_guard, L1BPromptGuard):
+            raise TypeError(
+                f"l1b_guard must be L1BPromptGuard or None, got {type(l1b_guard).__name__}"
+            )
+        self.l1b_guard: L1BPromptGuard = (
+            l1b_guard
+            if l1b_guard is not None
+            else L1BPromptGuard(
+                threshold=DEFAULT_L1B_THRESHOLD,
+                max_tokens=DEFAULT_MAX_TOKENS,
+                overlap_tokens=DEFAULT_OVERLAP_TOKENS,
+                use_safetensors=True,
+                scorer=deterministic_stub_pi_scorer,
+                backend="stub",
+            )
         )
 
     def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -775,6 +799,7 @@ class OfflinePipelineRunner:
         baseline_counts: Sequence[float] | None = None,
         asset_metadata: Mapping[str, Any] | None = None,
         risk_score: CompositeRiskScore | float | None = None,
+        l1b_guard: L1BPromptGuard | None = None,
     ) -> dict[str, Any]:
         """Execute stages (a)-(e) of the offline Rev C+ defensive pipeline."""
         resolved_run_id = _safe_ascii_id(
@@ -788,6 +813,11 @@ class OfflinePipelineRunner:
         req_approvals = require_strict_int(
             required_approvals, "required_approvals", minimum=0
         )
+        if l1b_guard is not None and not isinstance(l1b_guard, L1BPromptGuard):
+            raise TypeError(
+                f"l1b_guard must be L1BPromptGuard or None, got {type(l1b_guard).__name__}"
+            )
+        active_l1b_guard = l1b_guard if l1b_guard is not None else self.l1b_guard
 
         # (a) Telemetry ingestion -> reconciled OCSF normalization.
         rec = normalize_stream_reconciled(
@@ -804,9 +834,11 @@ class OfflinePipelineRunner:
                 "bypasses_ai": True,
                 "ai_invoked": False,
                 "executed": False,
+                "tainted": False,
                 "stage_order": stage_order,
                 "reconciliation": reconciliation,
                 "storm_dedup": None,
+                "l1b_prompt_guard": None,
                 "subgraph_summary": None,
                 "redaction_report": None,
                 "triage": None,
@@ -858,10 +890,12 @@ class OfflinePipelineRunner:
                 "bypasses_ai": True,
                 "ai_invoked": False,
                 "executed": False,
+                "tainted": False,
                 "stage_order": stage_order,
                 "reconciliation": reconciliation,
                 "storm_dedup": storm_dedup_summary,
                 "layer0": layer0,
+                "l1b_prompt_guard": None,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": None,
                 "triage": None,
@@ -899,10 +933,12 @@ class OfflinePipelineRunner:
                     "bypasses_ai": True,
                     "ai_invoked": False,
                     "executed": False,
+                    "tainted": bool(pre_gate["prompt_guard"]["suspected"]),
                     "stage_order": stage_order,
                     "reconciliation": reconciliation,
                     "storm_dedup": storm_dedup_summary,
                     "pre_model_gate": pre_gate,
+                    "l1b_prompt_guard": None,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": None,
                     "triage": None,
@@ -912,6 +948,70 @@ class OfflinePipelineRunner:
                     "analyst_queue_entry": aq_entry,
                     "queues": self._queue_counts(),
                 }
+
+        # (b3) Per-field sliding-window L1b Prompt-Guard before triage or gateway.
+        stage_order.append("l1b_prompt_guard")
+        scan_payload: Any = ocsf_events
+        if extra_context is not None:
+            safe_extra = {
+                str(k): v
+                for k, v in extra_context.items()
+                if str(k).lower() not in _REDACT_DROP_KEYS
+            }
+            if safe_extra:
+                scan_payload = {"events": ocsf_events, "extra_context": safe_extra}
+        l1b_result = active_l1b_guard.scan(scan_payload, analyst_queue=None)
+        if l1b_result["flagged"]:
+            aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                {
+                    "proposal_id": f"l1b-{resolved_run_id}",
+                    "run_id": resolved_run_id,
+                    "guard": "l1b_prompt_guard",
+                    "tainted": True,
+                    "model_id": l1b_result["model_id"],
+                    "backend": l1b_result["backend"],
+                    "max_score": l1b_result["max_score"],
+                    "threshold": l1b_result["threshold"],
+                    "flagged_field_names": [
+                        f["field"] for f in l1b_result["flagged_fields"]
+                    ],
+                    "total_fields_scanned": l1b_result["total_fields_scanned"],
+                    "total_chunks_scanned": l1b_result["total_chunks_scanned"],
+                    "chunked_field_count": l1b_result["chunked_field_count"],
+                    "subgraph_summary": subgraph["summary"],
+                },
+                rejected_by="verifier",
+                reason=l1b_result["reason"],
+                proposal_type="action",
+            )
+            l1b_report = {
+                **l1b_result,
+                "routed_to_analyst_queue": True,
+                "tainted": True,
+            }
+            return {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "blocked_by_l1b_prompt_guard",
+                "bypasses_ai": True,
+                "ai_invoked": False,
+                "executed": False,
+                "tainted": True,
+                "stage_order": stage_order,
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "pre_model_gate": pre_gate,
+                "l1b_prompt_guard": l1b_report,
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": None,
+                "triage": None,
+                "verification": None,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "analyst_queue_entry": aq_entry,
+                "queues": self._queue_counts(),
+            }
+        l1b_report = {**l1b_result, "tainted": False}
 
         # (c) CPU PII / token redaction -> quarantined read-only Tier-3 adapter.
         raw_triage_bundle: dict[str, Any] = {
@@ -972,10 +1072,12 @@ class OfflinePipelineRunner:
                     "bypasses_ai": False,
                     "ai_invoked": True,
                     "executed": False,
+                    "tainted": False,
                     "stage_order": [*stage_order, "triage", "l1_l2_disagreement"],
                     "reconciliation": reconciliation,
                     "storm_dedup": storm_dedup_summary,
                     "pre_model_gate": pre_gate,
+                    "l1b_prompt_guard": l1b_report,
                     "l1_l2_calibration": l1_l2_calibration,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
@@ -1024,10 +1126,12 @@ class OfflinePipelineRunner:
                 "bypasses_ai": False,
                 "ai_invoked": True,
                 "executed": False,
+                "tainted": False,
                 "stage_order": [*stage_order, "triage", "severity_floor"],
                 "reconciliation": reconciliation,
                 "storm_dedup": storm_dedup_summary,
                 "pre_model_gate": pre_gate,
+                "l1b_prompt_guard": l1b_report,
                 "l1_l2_calibration": l1_l2_calibration,
                 "severity_floor": severity_floor,
                 "subgraph_summary": subgraph["summary"],
@@ -1055,9 +1159,11 @@ class OfflinePipelineRunner:
                 "bypasses_ai": False,
                 "ai_invoked": True,
                 "executed": False,
+                "tainted": False,
                 "stage_order": [*stage_order, "triage", "severity_floor", "critic"],
                 "reconciliation": reconciliation,
                 "storm_dedup": storm_dedup_summary,
+                "l1b_prompt_guard": l1b_report,
                 "severity_floor": severity_floor,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
@@ -1099,9 +1205,11 @@ class OfflinePipelineRunner:
                     "bypasses_ai": False,
                     "ai_invoked": True,
                     "executed": False,
+                    "tainted": False,
                     "stage_order": [*stage_order, "triage", "severity_floor", "verify"],
                     "reconciliation": reconciliation,
                     "storm_dedup": storm_dedup_summary,
+                    "l1b_prompt_guard": l1b_report,
                     "severity_floor": severity_floor,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
@@ -1130,9 +1238,11 @@ class OfflinePipelineRunner:
                     "bypasses_ai": False,
                     "ai_invoked": True,
                     "executed": False,
+                    "tainted": False,
                     "stage_order": [*stage_order, "triage", "severity_floor", "verify"],
                     "reconciliation": reconciliation,
                     "storm_dedup": storm_dedup_summary,
+                    "l1b_prompt_guard": l1b_report,
                     "severity_floor": severity_floor,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
@@ -1231,6 +1341,7 @@ class OfflinePipelineRunner:
                 "bypasses_ai": False,
                 "ai_invoked": True,
                 "executed": False,
+                "tainted": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
                 "stage_order": [*stage_order, "triage", "severity_floor", "gateway"],
@@ -1238,6 +1349,7 @@ class OfflinePipelineRunner:
                 "storm_dedup": storm_dedup_summary,
                 "severity_floor": severity_floor,
                 "pre_model_gate": pre_gate,
+                "l1b_prompt_guard": l1b_report,
                 "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
@@ -1284,6 +1396,7 @@ class OfflinePipelineRunner:
                 "bypasses_ai": False,
                 "ai_invoked": True,
                 "executed": False,
+                "tainted": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
                 "stage_order": [*stage_order, "triage", "severity_floor", "executor"],
@@ -1291,6 +1404,7 @@ class OfflinePipelineRunner:
                 "storm_dedup": storm_dedup_summary,
                 "severity_floor": severity_floor,
                 "pre_model_gate": pre_gate,
+                "l1b_prompt_guard": l1b_report,
                 "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
@@ -1309,11 +1423,13 @@ class OfflinePipelineRunner:
             "bypasses_ai": False,
             "ai_invoked": True,
             "executed": True,
+            "tainted": False,
             "stage_order": [*stage_order, "triage", "severity_floor", "execute"],
             "reconciliation": reconciliation,
             "storm_dedup": storm_dedup_summary,
             "severity_floor": severity_floor,
             "pre_model_gate": pre_gate,
+            "l1b_prompt_guard": l1b_report,
             "l1_l2_calibration": l1_l2_calibration,
             "subgraph_summary": subgraph["summary"],
             "redaction_report": redaction_report,
