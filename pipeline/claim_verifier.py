@@ -161,6 +161,71 @@ def _split_typed_value(raw: str) -> tuple[str | None, str]:
     return None, text
 
 
+_CITED_FIELD_MAP: dict[str, str] = {
+    "ip": "ip",
+    "src_ip": "ip",
+    "dst_ip": "ip",
+    "src_endpoint.ip": "ip",
+    "dst_endpoint.ip": "ip",
+    "device.ip": "ip",
+    "pid": "pid",
+    "ppid": "pid",
+    "process.pid": "pid",
+    "process.ppid": "pid",
+    "process.parent_process.pid": "pid",
+    "host": "hostname",
+    "hostname": "hostname",
+    "device.hostname": "hostname",
+    "domain": "domain",
+    "src_endpoint.domain": "domain",
+    "dst_endpoint.domain": "domain",
+    "hash": "hash",
+    "sha256": "hash",
+    "sha1": "hash",
+    "md5": "hash",
+    "file.hash": "hash",
+    "process.hash": "hash",
+    "cve": "cve",
+    "cve_id": "cve",
+    "vulnerability": "cve",
+    "user": "user",
+    "username": "user",
+    "actor.user.name": "user",
+    "timestamp": "timestamp",
+    "time": "timestamp",
+    "utctime": "timestamp",
+    "event_id": "event_id",
+    "metadata.uid": "event_id",
+    "finding_info.uid": "event_id",
+}
+_CLAIM_TYPE_TO_REL_BUCKET: dict[str, str] = {
+    "ip": "ips",
+    "pid": "pids",
+    "hostname": "hostnames",
+    "domain": "domains",
+    "hash": "hashes",
+    "cve": "cves",
+    "user": "users",
+    "timestamp": "timestamps",
+    "event_id": "event_ids",
+    "ioc": "iocs",
+}
+
+
+def _normalize_cited_field(field_name: str, value: str) -> str:
+    key = field_name.strip().lower()
+    if key in _CITED_FIELD_MAP:
+        return _CITED_FIELD_MAP[key]
+    val = value.strip()
+    if _is_valid_ipv4(val):
+        return "ip"
+    if _HASH_RE.fullmatch(val):
+        return "hash"
+    if _CVE_RE.fullmatch(val):
+        return "cve"
+    return "ioc"
+
+
 def _add_value(bucket: set[str], value: Any, *, casefold: bool = False) -> None:
     if value is None or isinstance(value, bool):
         return
@@ -289,6 +354,23 @@ def extract_evidence_inventory(
             _record_entity("event_id", finding.get("uid"))
             _record_entity("ioc", finding.get("uid"))
             _record_entity("ioc", finding.get("title"))
+            for key in ("title", "uid", "desc", "description"):
+                raw_f = finding.get(key)
+                if isinstance(raw_f, str):
+                    for cve in _CVE_RE.findall(raw_f):
+                        _record_entity("cve", cve)
+        vulns = ev.get("vulnerabilities")
+        if isinstance(vulns, Sequence) and not isinstance(vulns, (str, bytes)):
+            for v_item in vulns:
+                if isinstance(v_item, Mapping):
+                    for vk in ("cve", "uid", "id"):
+                        vv = v_item.get(vk)
+                        if isinstance(vv, str):
+                            for cve in _CVE_RE.findall(vv):
+                                _record_entity("cve", cve)
+                elif isinstance(v_item, str):
+                    for cve in _CVE_RE.findall(v_item):
+                        _record_entity("cve", cve)
         raw_entities = ev.get("entities")
         if isinstance(raw_entities, Sequence) and not isinstance(
             raw_entities, (str, bytes)
@@ -357,7 +439,15 @@ def extract_relational_evidence(
             "ips": set(),
             "users": set(),
             "timestamps": set(),
+            "domains": set(),
+            "hashes": set(),
+            "cves": set(),
+            "iocs": set(),
         }
+
+        def _add_ioc(target: dict[str, set[str]], val: Any) -> None:
+            _add_value(target["iocs"], val, casefold=True)
+
         _add_value(rec["event_ids"], ev.get("event_id"))
         meta = ev.get("metadata")
         if isinstance(meta, Mapping):
@@ -367,16 +457,43 @@ def extract_relational_evidence(
         finding = ev.get("finding_info")
         if isinstance(finding, Mapping):
             _add_value(rec["event_ids"], finding.get("uid"))
+            _add_ioc(rec, finding.get("uid"))
+            _add_ioc(rec, finding.get("title"))
+            for fk in ("title", "uid", "desc", "description"):
+                fv = finding.get(fk)
+                if isinstance(fv, str):
+                    for cve in _CVE_RE.findall(fv):
+                        _add_value(rec["cves"], cve, casefold=True)
+        vulns = ev.get("vulnerabilities")
+        if isinstance(vulns, Sequence) and not isinstance(vulns, (str, bytes)):
+            for v_item in vulns:
+                if isinstance(v_item, Mapping):
+                    for vk in ("cve", "uid", "id"):
+                        vv = v_item.get(vk)
+                        if isinstance(vv, str):
+                            for cve in _CVE_RE.findall(vv):
+                                _add_value(rec["cves"], cve, casefold=True)
+                elif isinstance(v_item, str):
+                    for cve in _CVE_RE.findall(v_item):
+                        _add_value(rec["cves"], cve, casefold=True)
         device = ev.get("device")
         if isinstance(device, Mapping):
             _add_value(rec["hostnames"], device.get("hostname"), casefold=True)
             _add_value(rec["ips"], device.get("ip"))
+            _add_ioc(rec, device.get("hostname"))
+            _add_ioc(rec, device.get("ip"))
         src = ev.get("src_endpoint")
         if isinstance(src, Mapping):
             _add_value(rec["ips"], src.get("ip"))
+            _add_value(rec["domains"], src.get("domain"), casefold=True)
+            _add_ioc(rec, src.get("ip"))
+            _add_ioc(rec, src.get("domain"))
         dst = ev.get("dst_endpoint")
         if isinstance(dst, Mapping):
             _add_value(rec["ips"], dst.get("ip"))
+            _add_value(rec["domains"], dst.get("domain"), casefold=True)
+            _add_ioc(rec, dst.get("ip"))
+            _add_ioc(rec, dst.get("domain"))
         actor = ev.get("actor")
         if isinstance(actor, Mapping):
             user_obj = actor.get("user")
@@ -388,9 +505,33 @@ def extract_relational_evidence(
         if isinstance(proc, Mapping):
             _add_value(rec["pids"], proc.get("pid"))
             _add_value(rec["ppids"], proc.get("ppid"))
+            _add_ioc(rec, proc.get("name"))
             parent = proc.get("parent_process")
             if isinstance(parent, Mapping):
                 _add_value(rec["ppids"], parent.get("pid"))
+                _add_ioc(rec, parent.get("name"))
+            pfile = proc.get("file")
+            if isinstance(pfile, Mapping):
+                hashes = pfile.get("hashes")
+                if isinstance(hashes, Sequence) and not isinstance(
+                    hashes, (str, bytes)
+                ):
+                    for h_item in hashes:
+                        if isinstance(h_item, Mapping):
+                            _add_value(rec["hashes"], h_item.get("value"), casefold=True)
+                            _add_ioc(rec, h_item.get("value"))
+        file_info = ev.get("file")
+        if isinstance(file_info, Mapping):
+            _add_ioc(rec, file_info.get("path"))
+            hashes = file_info.get("hashes")
+            if isinstance(hashes, Sequence) and not isinstance(hashes, (str, bytes)):
+                for h_item in hashes:
+                    if isinstance(h_item, Mapping):
+                        _add_value(rec["hashes"], h_item.get("value"), casefold=True)
+                        _add_ioc(rec, h_item.get("value"))
+        net = ev.get("network")
+        if isinstance(net, Mapping):
+            _add_ioc(rec, net.get("http_uri"))
         for ts_key in ("time", "timestamp", "UtcTime"):
             raw_ts = ev.get(ts_key)
             if raw_ts is not None and not isinstance(raw_ts, bool):
@@ -408,12 +549,25 @@ def extract_relational_evidence(
                 if isinstance(entry, Mapping):
                     etype = str(entry.get("type", "")).strip().lower()
                     val = entry.get("value")
+                    _add_ioc(rec, val)
                     if etype == "ip":
                         _add_value(rec["ips"], val)
                     elif etype == "user":
                         _add_value(rec["users"], val, casefold=True)
                     elif etype in {"host", "hostname"}:
                         _add_value(rec["hostnames"], val, casefold=True)
+                    elif etype == "pid":
+                        _add_value(rec["pids"], val)
+                    elif etype == "ppid":
+                        _add_value(rec["ppids"], val)
+                    elif etype == "domain":
+                        _add_value(rec["domains"], val, casefold=True)
+                    elif etype == "hash":
+                        _add_value(rec["hashes"], val, casefold=True)
+                    elif etype == "cve":
+                        _add_value(rec["cves"], val, casefold=True)
+                    elif etype in {"event", "event_id"}:
+                        _add_value(rec["event_ids"], val)
         event_records.append(rec)
 
     if isinstance(subgraph, Mapping):
@@ -467,6 +621,10 @@ def extract_relational_evidence(
             "ips": set(),
             "users": set(),
             "timestamps": set(),
+            "domains": set(),
+            "hashes": set(),
+            "cves": set(),
+            "iocs": set(),
         }
         while queue:
             idx = queue.popleft()
@@ -478,6 +636,10 @@ def extract_relational_evidence(
             comp["ips"].update(rec["ips"])
             comp["users"].update(rec["users"])
             comp["timestamps"].update(rec["timestamps"])
+            comp["domains"].update(rec["domains"])
+            comp["hashes"].update(rec["hashes"])
+            comp["cves"].update(rec["cves"])
+            comp["iocs"].update(rec["iocs"])
             for nxt in adj[idx]:
                 if nxt not in visited:
                     visited.add(nxt)
@@ -600,9 +762,67 @@ def _extract_relational_tuples(
                     }
                 )
 
+    def _build_from_cited_evidence(raw_ce: Any) -> None:
+        if not isinstance(raw_ce, Sequence) or isinstance(raw_ce, (str, bytes)):
+            return
+        for entry in raw_ce:
+            if not isinstance(entry, Mapping):
+                continue
+            field_raw = entry.get("field")
+            eid_raw = entry.get("event_id")
+            val_raw = entry.get("value")
+            if (
+                not isinstance(field_raw, str)
+                or not field_raw.strip()
+                or not isinstance(eid_raw, str)
+                or not eid_raw.strip()
+            ):
+                continue
+            valid_str = isinstance(val_raw, str) and bool(val_raw.strip())
+            valid_int = isinstance(val_raw, int) and not isinstance(val_raw, bool)
+            if not (valid_str or valid_int):
+                continue
+            val_str = str(val_raw).strip().rstrip(".,;:")
+            eid_str = eid_raw.strip()
+            ctype = _normalize_cited_field(field_raw, val_str)
+            bucket = _CLAIM_TYPE_TO_REL_BUCKET.get(ctype, "iocs")
+            if bucket == "event_ids" and val_str == eid_str:
+                continue
+            attrs: dict[str, set[str]] = {
+                "event_ids": {eid_str},
+                "hostnames": set(),
+                "pids": set(),
+                "ips": set(),
+                "users": set(),
+                "timestamps": set(),
+                "domains": set(),
+                "hashes": set(),
+                "cves": set(),
+                "iocs": set(),
+            }
+            if bucket == "timestamps":
+                norm_ts = _normalize_timestamp(val_str)
+                _add_val_to_bucket(
+                    attrs[bucket], norm_ts if norm_ts is not None else val_str
+                )
+            elif bucket in {"hostnames", "users", "domains", "hashes", "cves", "iocs"}:
+                _add_val_to_bucket(attrs[bucket], val_str, casefold=True)
+            else:
+                _add_val_to_bucket(attrs[bucket], val_str)
+            tuples.append(
+                {
+                    "source": "cited_evidence",
+                    "field": f"cited_evidence:{field_raw.strip()}",
+                    "attrs": attrs,
+                }
+            )
+
     if isinstance(model_output, str):
         _build_from_narrative(model_output, "raw_text")
         return tuples
+
+    if "cited_evidence" in model_output and model_output.get("cited_evidence") is not None:
+        _build_from_cited_evidence(model_output.get("cited_evidence"))
 
     for field_name in _RELATIONAL_CLAIM_FIELDS:
         raw_claims = model_output.get(field_name)
@@ -623,7 +843,18 @@ def _tuple_matches_component(
     attrs: Mapping[str, set[str]],
     comp: Mapping[str, set[str]],
 ) -> bool:
-    for key in ("event_ids", "hostnames", "pids", "ips", "users", "timestamps"):
+    for key in (
+        "event_ids",
+        "hostnames",
+        "pids",
+        "ips",
+        "users",
+        "timestamps",
+        "domains",
+        "hashes",
+        "cves",
+        "iocs",
+    ):
         required = attrs.get(key)
         if required and not required.issubset(comp[key]):
             return False
@@ -690,6 +921,36 @@ def extract_claimed_entities(
             else:
                 _add_claim(default_type, text, field_name)
 
+    if "cited_evidence" in model_output and model_output.get("cited_evidence") is not None:
+        raw_ce = model_output.get("cited_evidence")
+        if not isinstance(raw_ce, Sequence) or isinstance(raw_ce, (str, bytes)):
+            _add_claim("cited_evidence", str(raw_ce)[:64] or "malformed", "cited_evidence")
+        else:
+            for idx, entry in enumerate(raw_ce):
+                if not isinstance(entry, Mapping):
+                    _add_claim(
+                        "cited_evidence", f"malformed_entry_{idx}", "cited_evidence"
+                    )
+                    continue
+                field_raw = entry.get("field")
+                eid_raw = entry.get("event_id")
+                val_raw = entry.get("value")
+                valid_field = isinstance(field_raw, str) and bool(field_raw.strip())
+                valid_eid = isinstance(eid_raw, str) and bool(eid_raw.strip())
+                valid_str = isinstance(val_raw, str) and bool(val_raw.strip())
+                valid_int = isinstance(val_raw, int) and not isinstance(val_raw, bool)
+                if not (valid_field and valid_eid and (valid_str or valid_int)):
+                    _add_claim(
+                        "cited_evidence", f"malformed_entry_{idx}", "cited_evidence"
+                    )
+                    continue
+                field_clean = str(field_raw).strip()
+                val_str = str(val_raw).strip()
+                eid_str = str(eid_raw).strip()
+                ctype = _normalize_cited_field(field_clean, val_str)
+                _add_claim(ctype, val_str, f"cited_evidence:{field_clean}")
+                _add_claim("event_id", eid_str, "cited_evidence:event_id")
+
     for rel_field in _RELATIONAL_CLAIM_FIELDS:
         raw_claims = model_output.get(rel_field)
         if isinstance(raw_claims, Sequence) and not isinstance(
@@ -726,6 +987,8 @@ def extract_claimed_entities(
 
 def _is_claim_grounded(claim: Mapping[str, str], inv: Mapping[str, set[str]]) -> bool:
     ctype = claim["type"]
+    if ctype == "cited_evidence":
+        return False
     raw_val = claim["value"].strip()
     folded = raw_val.rstrip(".").casefold()
     if ctype == "ip":
@@ -773,6 +1036,11 @@ def verify_claim_grounding(
     relational_evidence = extract_relational_evidence(ocsf_events, subgraph)
     components = relational_evidence["lineage_components"]
     claims = extract_claimed_entities(model_output)
+    cited_evidence_count = 0
+    if isinstance(model_output, Mapping):
+        raw_ce = model_output.get("cited_evidence")
+        if isinstance(raw_ce, Sequence) and not isinstance(raw_ce, (str, bytes)):
+            cited_evidence_count = len(raw_ce)
 
     grounded_claims: list[dict[str, str]] = []
     fabricated_claims: list[dict[str, str]] = []
@@ -834,9 +1102,35 @@ def verify_claim_grounding(
         "schema": "claim_grounding_v1",
         "grounded": grounded,
         "checked_count": len(claims),
+        "cited_evidence_count": cited_evidence_count,
+        "non_vacuous": len(claims) > 0,
         "grounded_claims": grounded_claims,
         "fabricated_claims": fabricated_claims,
         "relational_violations": relational_violations,
         "routed_to_analyst_queue": routed,
         "reason": reason,
+    }
+
+
+def summarize_claim_verification_batch(
+    results: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate claim-grounding results to track non-vacuous coverage and failures."""
+    total_rows = len(results)
+    grounded_count = sum(1 for r in results if r.get("grounded") is True)
+    routed_count = sum(1 for r in results if r.get("routed_to_analyst_queue") is True)
+    rows_with_claims = sum(1 for r in results if int(r.get("checked_count", 0)) > 0)
+    rows_zero_claims = total_rows - rows_with_claims
+    total_checked = sum(int(r.get("checked_count", 0)) for r in results)
+    total_fabricated = sum(len(r.get("fabricated_claims", ())) for r in results)
+    total_rel_viol = sum(len(r.get("relational_violations", ())) for r in results)
+    return {
+        "total_rows": total_rows,
+        "grounded_count": grounded_count,
+        "routed_to_analyst_queue_count": routed_count,
+        "rows_with_extracted_claims": rows_with_claims,
+        "rows_with_zero_claims_extracted": rows_zero_claims,
+        "total_claims_checked": total_checked,
+        "total_fabricated_claims": total_fabricated,
+        "total_relational_violations": total_rel_viol,
     }

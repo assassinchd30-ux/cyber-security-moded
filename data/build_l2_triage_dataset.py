@@ -39,6 +39,8 @@ REQUIRED_TRIAGE_KEYS: tuple[str, ...] = (
     "escalate_to_human",
     "defensive_next_step",
 )
+OPTIONAL_TRIAGE_KEYS: tuple[str, ...] = ("cited_evidence",)
+CITED_EVIDENCE_ENTRY_KEYS: tuple[str, ...] = ("field", "value", "event_id")
 L2_SYSTEM_PROMPT = (
     "You are a strictly defensive SOC triage assistant (PROTOTYPE / LAB). "
     "Analyze the provided public security advisory or detection rule metadata "

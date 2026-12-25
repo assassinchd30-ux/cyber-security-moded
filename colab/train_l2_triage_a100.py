@@ -165,6 +165,25 @@ def parse_and_validate_triage_json(
     if not isinstance(parsed["escalate_to_human"], bool):
         return False, None, "escalate_to_human_not_bool"
 
+    if "cited_evidence" in parsed:
+        ce = parsed["cited_evidence"]
+        if not isinstance(ce, list):
+            return False, None, "invalid_cited_evidence_not_list"
+        if len(ce) > 64:
+            return False, None, "invalid_cited_evidence_too_many_entries"
+        for idx, entry in enumerate(ce):
+            if not isinstance(entry, dict):
+                return False, None, f"invalid_cited_evidence_entry_not_dict:{idx}"
+            for key in ("field", "event_id"):
+                val = entry.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    return False, None, f"invalid_cited_evidence_entry_{key}:{idx}"
+            ev_val = entry.get("value")
+            valid_str = isinstance(ev_val, str) and bool(ev_val.strip())
+            valid_int = isinstance(ev_val, int) and not isinstance(ev_val, bool)
+            if not (valid_str or valid_int):
+                return False, None, f"invalid_cited_evidence_entry_value:{idx}"
+
     return True, parsed, None
 
 
