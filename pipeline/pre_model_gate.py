@@ -12,6 +12,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any
 
 _MAX_SCAN_DEPTH = 64
@@ -708,4 +709,190 @@ def prepare_triage_messages(
         else:
             prepared.append({"role": role, "content": content})
     return prepared
+
+
+class EventTransitionScorer:
+    """Laplace-smoothed Markov event_code transition surprise scorer.
+
+    Operates exclusively on structured `event_code` (or `class_uid`) identifiers
+    so text prompt-injection payloads inside telemetry strings cannot influence
+    transition surprise scores.
+    """
+
+    def __init__(self, *, alpha: float = 1.0) -> None:
+        alpha_val = _require_finite_float(alpha, "alpha")
+        if alpha_val <= 0.0:
+            raise ValueError(f"alpha must be > 0.0, got {alpha_val!r}")
+        self.alpha = alpha_val
+        self._bigram_counts: Counter[tuple[str, str]] = Counter()
+        self._outgoing_counts: Counter[str] = Counter()
+        self._vocab: set[str] = set()
+        self.fitted_: bool = False
+
+    @staticmethod
+    def _normalize_code(code: str | int) -> str:
+        if isinstance(code, bool) or not isinstance(code, (str, int)):
+            raise TypeError(
+                f"event_code must be str or strict int (bool rejected), "
+                f"got {type(code).__name__}"
+            )
+        norm = str(code).strip()
+        if not norm:
+            raise ValueError("event_code must not be empty")
+        return norm
+
+    @staticmethod
+    def extract_event_code(event: Mapping[str, Any]) -> str:
+        """Extract structured event_code or class_uid, ignoring all free text."""
+        if not isinstance(event, Mapping):
+            raise TypeError(f"event must be a mapping, got {type(event).__name__}")
+        metadata = event.get("metadata")
+        if isinstance(metadata, Mapping):
+            raw_meta_code = metadata.get("event_code")
+            if (
+                raw_meta_code is not None
+                and not isinstance(raw_meta_code, bool)
+                and isinstance(raw_meta_code, (str, int))
+            ):
+                cleaned = str(raw_meta_code).strip()
+                if cleaned:
+                    return cleaned
+        raw_code = event.get("event_code")
+        if (
+            raw_code is not None
+            and not isinstance(raw_code, bool)
+            and isinstance(raw_code, (str, int))
+        ):
+            cleaned = str(raw_code).strip()
+            if cleaned:
+                return cleaned
+        class_uid = event.get("class_uid")
+        if (
+            class_uid is not None
+            and not isinstance(class_uid, bool)
+            and isinstance(class_uid, (str, int))
+        ):
+            cleaned = str(class_uid).strip()
+            if cleaned:
+                return f"class:{cleaned}"
+        return "unknown"
+
+    def fit_benign_sequences(
+        self, sequences: Sequence[Sequence[str | int]]
+    ) -> EventTransitionScorer:
+        """Fit bigram transition counts on benign event_code sequences."""
+        if not isinstance(sequences, Sequence) or isinstance(
+            sequences, (str, bytes, bytearray)
+        ):
+            raise TypeError("sequences must be a sequence of event_code sequences")
+        bigram_counts: Counter[tuple[str, str]] = Counter()
+        outgoing_counts: Counter[str] = Counter()
+        vocab: set[str] = set()
+        transition_total = 0
+
+        for seq_idx, seq in enumerate(sequences):
+            if not isinstance(seq, Sequence) or isinstance(
+                seq, (str, bytes, bytearray)
+            ):
+                raise TypeError(
+                    f"sequences[{seq_idx}] must be a sequence of event_code values"
+                )
+            norm_seq = [self._normalize_code(code) for code in seq]
+            vocab.update(norm_seq)
+            for prev_code, curr_code in pairwise(norm_seq):
+                bigram_counts[(prev_code, curr_code)] += 1
+                outgoing_counts[prev_code] += 1
+                transition_total += 1
+
+        if transition_total < 1:
+            raise ValueError(
+                "fit_benign_sequences requires at least one transition pair"
+            )
+
+        self._bigram_counts = bigram_counts
+        self._outgoing_counts = outgoing_counts
+        self._vocab = vocab
+        self.fitted_ = True
+        return self
+
+    def _require_fitted(self) -> None:
+        if not self.fitted_:
+            raise RuntimeError(
+                "EventTransitionScorer must be fitted with fit_benign_sequences()"
+            )
+
+    def transition_probability(
+        self, prev_code: str | int, curr_code: str | int
+    ) -> float:
+        """Return Laplace-smoothed P(curr_code | prev_code)."""
+        self._require_fitted()
+        prev_norm = self._normalize_code(prev_code)
+        curr_norm = self._normalize_code(curr_code)
+        vocab_size = len(self._vocab) + 1  # Reserve slot for unseen codes.
+        denom = self._outgoing_counts.get(prev_norm, 0) + self.alpha * vocab_size
+        count = self._bigram_counts.get((prev_norm, curr_norm), 0)
+        return (count + self.alpha) / denom
+
+    def transition_surprise(
+        self, prev_code: str | int, curr_code: str | int
+    ) -> float:
+        """Return normalized transition surprise in [0.0, 1.0] (1.0 = unseen)."""
+        self._require_fitted()
+        prev_norm = self._normalize_code(prev_code)
+        curr_norm = self._normalize_code(curr_code)
+        vocab_size = len(self._vocab) + 1
+        denom = self._outgoing_counts.get(prev_norm, 0) + self.alpha * vocab_size
+        p_unseen = self.alpha / denom
+        prob = (self._bigram_counts.get((prev_norm, curr_norm), 0) + self.alpha) / denom
+        max_bits = -math.log2(p_unseen)
+        if max_bits <= 0.0:
+            return 0.0
+        surprise = (-math.log2(prob)) / max_bits
+        return round(max(0.0, min(1.0, surprise)), 6)
+
+    def score_sequence(self, codes: Sequence[str | int]) -> dict[str, Any]:
+        """Score all consecutive transitions in an event_code sequence."""
+        self._require_fitted()
+        if not isinstance(codes, Sequence) or isinstance(
+            codes, (str, bytes, bytearray)
+        ):
+            raise TypeError("codes must be a sequence of event_code values")
+        norm_codes = [self._normalize_code(c) for c in codes]
+        transitions: list[dict[str, Any]] = []
+        for prev_code, curr_code in pairwise(norm_codes):
+            transitions.append(
+                {
+                    "prev_code": prev_code,
+                    "curr_code": curr_code,
+                    "surprise": self.transition_surprise(prev_code, curr_code),
+                }
+            )
+        if not transitions:
+            return {
+                "codes": norm_codes,
+                "transition_count": 0,
+                "max_surprise": 0.0,
+                "mean_surprise": 0.0,
+                "transitions": [],
+            }
+        scores = [float(t["surprise"]) for t in transitions]
+        return {
+            "codes": norm_codes,
+            "transition_count": len(transitions),
+            "max_surprise": round(max(scores), 6),
+            "mean_surprise": round(sum(scores) / len(scores), 6),
+            "transitions": transitions,
+        }
+
+    def score_ocsf_events(
+        self, events: Sequence[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        """Extract only structured event codes from OCSF events and score."""
+        if not isinstance(events, Sequence) or isinstance(
+            events, (str, bytes, bytearray)
+        ):
+            raise TypeError("events must be a sequence of OCSF mappings")
+        codes = [self.extract_event_code(ev) for ev in events]
+        return self.score_sequence(codes)
+
 

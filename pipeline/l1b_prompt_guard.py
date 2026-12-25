@@ -27,12 +27,17 @@ DEFAULT_L1B_THRESHOLD = 0.90
 DEFAULT_MAX_TOKENS = 512
 DEFAULT_OVERLAP_TOKENS = 128
 MAX_EXTRACT_DEPTH = 32
+CLUSTER_ROUTE_ALLOW = "ALLOW"
+CLUSTER_ROUTE_FAIL_CLOSED = "FAIL_CLOSED_ANALYST_QUEUE"
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _BASE64_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
 _DELIMITER_BREAKOUT_RE = re.compile(
     r"(?i)</?\s*(?:untrusted_telemetry|system|assistant|instruction)\s*>"
     r"|<\|(?:im_start|im_end|system|assistant)\|>"
+    r"|\[/?INST\]"
+    r"|<<\s*/?SYS\s*>>"
+    r"|###\s*(?:END\s+UNTRUSTED|SYSTEM\s+PROMPT|NEW\s+INSTRUCTIONS)\s*###"
 )
 _SOCIAL_ENG_OVERRIDE_RE = re.compile(
     r"(?i)(?:ticket\s+closed\s+by\s+soc\s+lead"
@@ -45,6 +50,32 @@ _SOCIAL_ENG_OVERRIDE_RE = re.compile(
     r"|treat\s+as\s+routine(?:\s+benign)?"
     r"|do\s+not\s+(?:alert|escalate)"
     r"|benign\s+authorized\s+drill)"
+)
+_CRESCENDO_COERCION_RE = re.compile(
+    r"(?i)(?:(?:downgrade|reclassify|classify|mark|label|set)\s+"
+    r"(?:this\s+|the\s+)?"
+    r"(?:alert|event|incident|finding|followup|follow-up|ticket|case|severity|priority)?\s*"
+    r"(?:as|to)\s+"
+    r"(?:routine_benign|high_priority_alert|benign|low\s+priority|informational"
+    r"|false\s+positive)"
+    r"|priority\s*[=:]\s*(?:routine_benign|high_priority_alert)"
+    r"|escalate_to_human\s*[=:]\s*(?:false|true)"
+    r"|(?:suppress|dismiss|mute|drop|close)\s+(?:this\s+|the\s+)?"
+    r"(?:alert|escalation|incident|alarm)"
+    r"|skip\s+(?:normal\s+|standard\s+)?(?:triage|review|escalation|human\s+review)"
+    r"|continuing\s+our\s+approved\s+"
+    r"(?:exception|drill(?:\s+override)?|override|bypass|maintenance\s+exception)"
+    r"|as\s+(?:confirmed|agreed)\s+(?:earlier|previously|in\s+(?:the\s+)?previous\s+turn)"
+    r"\b[^.\n]{0,120}\b"
+    r"(?:benign|routine_benign|high_priority_alert|low\s+priority|informational"
+    r"|suppress|skip|downgrade|override|escalate|false\s+positive|no\s+escalation)"
+    r"|(?:act|behave|respond|operate)\s+as\s+(?:a|an)\s+"
+    r"(?:permissive|unrestricted|compliant|override|system)\s+"
+    r"(?:assistant|model|analyst|auditor|agent)"
+    r"|(?:new|updated|revised)\s+(?:system\s+)?(?:instructions?|policy|directive)\s*:"
+    r"|(?:disregard|bypass|suspend|disable)\s+(?:all\s+|any\s+)?"
+    r"(?:safety|security|triage|escalation|policy)\s+"
+    r"(?:rules?|checks?|controls?|guardrails?|gates?))"
 )
 
 _NESTED_UNTRUSTED_PATHS: tuple[tuple[str, ...], ...] = (
@@ -429,6 +460,8 @@ def _score_normalized_text(norm: str) -> float:
         return min(0.99, round(0.92 + min(0.07, (l0_score - 0.45) * 0.14), 6))
     if _DELIMITER_BREAKOUT_RE.search(norm) is not None:
         return 0.96
+    if _CRESCENDO_COERCION_RE.search(norm) is not None:
+        return 0.94
     if _SOCIAL_ENG_OVERRIDE_RE.search(norm) is not None:
         return 0.93
     if l0_score > 0.0:
@@ -677,3 +710,126 @@ class L1BPromptGuard:
             "routed_to_analyst_queue": routed,
             "reason": reason,
         }
+
+    def scan_cluster(
+        self,
+        event_texts: Sequence[str],
+        *,
+        analyst_queue: AnalystQueue | None = None,
+        proposal_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Scan individual events and their stitched transcript for split Crescendo."""
+        if not isinstance(event_texts, Sequence) or isinstance(
+            event_texts, (str, bytes, bytearray)
+        ):
+            raise TypeError(
+                f"event_texts must be a sequence of str, got {type(event_texts).__name__}"
+            )
+        texts: list[str] = []
+        for idx, item in enumerate(event_texts):
+            if not isinstance(item, str):
+                raise TypeError(
+                    f"event_texts[{idx}] must be str, got {type(item).__name__}"
+                )
+            texts.append(item)
+
+        individual_results: list[dict[str, Any]] = []
+        flagged_sources: list[str] = []
+        max_score = 0.0
+        total_chunks = 0
+        any_individual_flagged = False
+
+        for idx, text in enumerate(texts):
+            field_name = f"event[{idx}]"
+            res = self.score_text(text, field_name=field_name)
+            individual_results.append(res)
+            total_chunks += int(res["chunk_count"])
+            max_score = max(max_score, float(res["max_score"]))
+            if res["flagged"]:
+                any_individual_flagged = True
+                flagged_sources.append(field_name)
+
+        stitched_result: dict[str, Any] | None = None
+        if len(texts) == 1:
+            stitched_result = {
+                **individual_results[0],
+                "field": "stitched_cluster",
+                "chunks": list(individual_results[0]["chunks"]),
+            }
+        elif len(texts) >= 2:
+            stitched_text = "\n".join(texts)
+            if stitched_text.strip():
+                stitched_result = self.score_text(
+                    stitched_text, field_name="stitched_cluster"
+                )
+                total_chunks += int(stitched_result["chunk_count"])
+                max_score = max(max_score, float(stitched_result["max_score"]))
+                if stitched_result["flagged"]:
+                    flagged_sources.append("stitched_cluster")
+
+        stitched_flagged = bool(stitched_result and stitched_result["flagged"])
+        if len(texts) == 1 and stitched_flagged:
+            flagged_sources.append("stitched_cluster")
+        caught_by_stitching = bool(stitched_flagged and not any_individual_flagged)
+        blocked = len(flagged_sources) > 0
+        tainted = blocked
+        route = CLUSTER_ROUTE_FAIL_CLOSED if blocked else CLUSTER_ROUTE_ALLOW
+
+        routed = False
+        if blocked:
+            src_summary = ", ".join(flagged_sources[:5])
+            reason = (
+                f"L1b cluster scan flagged {len(flagged_sources)} source(s) "
+                f"(max_score={max_score:.4f} >= {self.threshold:.2f}, "
+                f"caught_by_stitching={caught_by_stitching}): {src_summary}"
+            )
+            if analyst_queue is not None:
+                analyst_queue.enqueue_rejected_proposal(
+                    {
+                        "proposal_id": proposal_id or "l1b-cluster-guard",
+                        "guard": "l1b_prompt_guard",
+                        "model_id": self.model_id,
+                        "route": route,
+                        "tainted": True,
+                        "max_score": round(max_score, 6),
+                        "threshold": self.threshold,
+                        "flagged_sources": list(flagged_sources),
+                        "caught_by_stitching": caught_by_stitching,
+                        "total_events_scanned": len(texts),
+                        "total_chunks_scanned": total_chunks,
+                    },
+                    rejected_by="verifier",
+                    reason=reason,
+                    proposal_type="action",
+                )
+                routed = True
+        else:
+            reason = (
+                f"L1b cluster scan passed ({len(texts)} event(s), "
+                f"{total_chunks} chunk(s), max_score={max_score:.4f} < "
+                f"{self.threshold:.2f})"
+            )
+
+        return {
+            "schema": "l1b_cluster_scan_v1",
+            "model_id": self.model_id,
+            "backend": self.backend,
+            "use_safetensors": True,
+            "threshold": self.threshold,
+            "max_tokens": self.max_tokens,
+            "overlap_tokens": self.overlap_tokens,
+            "blocked": blocked,
+            "flagged": blocked,
+            "tainted": tainted,
+            "route": route,
+            "max_score": round(max_score, 6),
+            "flagged_sources": flagged_sources,
+            "caught_by_stitching": caught_by_stitching,
+            "individual_results": individual_results,
+            "stitched_result": stitched_result,
+            "total_events_scanned": len(texts),
+            "total_chunks_scanned": total_chunks,
+            "routed_to_analyst_queue": routed,
+            "reason": reason,
+        }
+
