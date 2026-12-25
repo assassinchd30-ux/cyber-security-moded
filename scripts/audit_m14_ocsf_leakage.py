@@ -28,7 +28,8 @@ from pathlib import Path
 from typing import Any
 
 _TOKEN_PROXY_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
-_SID_RE = re.compile(r"\bS-1-(?:5-\d+(?:-\d+)*|[0-4]-\d+)\b")
+_SID_RE = re.compile(r"\bS-1-(?:5-\d+(?:-\d+)*|[0-4]-\d+(?:-\d+)*)\b", re.IGNORECASE)
+_WELL_KNOWN_SID_RE = re.compile(r"^S-1-5-(?:18|19|20|32(?:-\d+)*)$", re.IGNORECASE)
 _RULE_NAME_TEXT_RE = re.compile(
     r"(?i)(?:\brule_?name\s*[=:]\s*['\"]?[^'\",}\s]+|"
     r"\btechnique_id\s*=\s*T\d{4}(?:\.\d{3})?|"
@@ -65,6 +66,7 @@ _LAB_USERNAMES: frozenset[str] = frozenset({"pgustavo", "cbrown", "nromanoff"})
 _ALLOWED_ACTOR_DOMAINS: frozenset[str] = frozenset(
     {
         "corp-m14",
+        "corp-domain",
         "nt authority",
         "builtin",
         "nt service",
@@ -246,8 +248,9 @@ def _collect_structured_ips(ev: Mapping[str, Any]) -> list[str]:
 
 
 def gate_2_pii_sid_ip_scrub(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Gate 2: Zero Windows SIDs, lab usernames/domains, or non-RFC5737 IPv4s."""
+    """Gate 2: Zero non-well-known SIDs, lab usernames/domains, or non-RFC5737 IPv4s."""
     sid_hits = 0
+    well_known_sid_info_hits = 0
     lab_username_hits = 0
     raw_non_rfc5737_ip_hits = 0
     affected_rows = 0
@@ -257,9 +260,13 @@ def gate_2_pii_sid_ip_scrub(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         ev = row.get("ocsf_event") if isinstance(row.get("ocsf_event"), Mapping) else {}
         row_hit = False
 
-        if _SID_RE.search(input_text) is not None:
-            sid_hits += 1
-            row_hit = True
+        sids = _SID_RE.findall(input_text)
+        if sids:
+            if any(_WELL_KNOWN_SID_RE.fullmatch(tok) for tok in sids):
+                well_known_sid_info_hits += 1
+            if any(not _WELL_KNOWN_SID_RE.fullmatch(tok) for tok in sids):
+                sid_hits += 1
+                row_hit = True
 
         user_hit = False
         lower_text = input_text.lower()
@@ -326,6 +333,7 @@ def gate_2_pii_sid_ip_scrub(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         "total_rows": len(rows),
         "affected_rows": affected_rows,
         "sid_hits": sid_hits,
+        "well_known_sid_info_hits": well_known_sid_info_hits,
         "lab_username_hits": lab_username_hits,
         "raw_non_rfc5737_ip_hits": raw_non_rfc5737_ip_hits,
         "total_hits": total_hits,

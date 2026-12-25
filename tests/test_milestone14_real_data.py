@@ -316,6 +316,8 @@ def test_identifier_scrubber_removes_host_ip_user_sid_email_shortcuts() -> None:
     assert "C:\\\\Windows\\\\System32\\\\comsvcs.dll" in blob
     assert "/user:acct-" in blob
     assert "/rc4:REDACTED_" in blob
+    assert "S-1-5-21-" not in blob
+    assert "--sid <SID>" in blob
 
 
 def test_offline_pipeline_metadata_balance_replay_egress_and_leakage(
@@ -647,11 +649,14 @@ def test_scrubber_preserves_windows_registry_subkeys_while_scrubbing_domain_user
     smix = scrub_ocsf_event(normalize_record(raw_mixed_cmd), seed=1401, capture_id="reg_t")
 
     assert "Internet Settings\\Connections" in s12["file"]["path"]
+    assert "S-1-5-19" in s12["file"]["path"]
     assert "CORP-M14\\acct-" not in s12["file"]["path"]
     assert s12["actor"]["user"]["name"].startswith("CORP-M14\\acct-")
     assert "wardog" not in json.dumps(s12)
 
     assert "Compatibility Assistant\\Store" in s13["file"]["path"]
+    assert "HKU\\<SID>\\Software" in s13["file"]["path"]
+    assert "S-1-5-21-" not in s13["file"]["path"]
     assert "CORP-M14\\acct-" not in s13["file"]["path"]
     assert "3940915590" not in s13["file"]["path"]
     assert "C:\\Users\\acct-" in s13["file"]["path"]
@@ -820,5 +825,76 @@ def test_scrubber_preserves_windows_prefetch_and_etl_filenames() -> None:
     assert ".m14-ext.invalid" not in scrubbed_pf["file"]["path"]
     assert scrubbed_etl["file"]["path"] == "C:\\Windows\\Logs\\trace.etl"
     assert ".m14-ext.invalid" not in scrubbed_etl["file"]["path"]
+
+
+def test_scrubber_step1_lab_admin_domains_and_sid_policy() -> None:
+    panda_ev = normalize_record(
+        {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "EventID": 1,
+            "UtcTime": "2026-10-01 12:00:00.000",
+            "Computer": "WORKSTATION5",
+            "User": "PANDALAB\\Administrator",
+            "Image": "C:\\Windows\\System32\\whoami.exe",
+            "CommandLine": "whoami.exe /note PANDALAB\\Administrator ATTACKRANGE\\Administrator",
+        }
+    )
+    attack_ev = normalize_record(
+        {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "EventID": 1,
+            "UtcTime": "2026-10-01 12:00:01.000",
+            "Computer": "WORKSTATION5",
+            "User": "ATTACKRANGE\\Administrator",
+            "Image": "C:\\Windows\\System32\\whoami.exe",
+            "CommandLine": "whoami.exe /all",
+        }
+    )
+    sys_ev = normalize_record(
+        {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "EventID": 1,
+            "UtcTime": "2026-10-01 12:00:02.000",
+            "Computer": "WORKSTATION5",
+            "User": "NT AUTHORITY\\SYSTEM",
+            "Image": "C:\\Windows\\System32\\services.exe",
+            "CommandLine": (
+                "svc.exe --acct \"NT AUTHORITY\\SYSTEM\" "
+                "--d3 S-1-5-21-477444970-2264162048-1418806404 "
+                "--d4 S-1-5-21-3940915590-64593676-1414006259-1001 "
+                "--s80 S-1-5-80-123231216-2592883651-3715271367-3753151631-4175906628 "
+                "--s87 S-1-5-87-2912274048-3994893941-1669128114-1310430903-1263774323 "
+                "--w18 S-1-5-18 --w19 S-1-5-19 --w20 S-1-5-20 --w32 S-1-5-32-544"
+            ),
+        }
+    )
+
+    s_panda = scrub_ocsf_event(panda_ev, seed=1401, capture_id="step1_t")
+    s_attack = scrub_ocsf_event(attack_ev, seed=1401, capture_id="step1_t")
+    s_sys = scrub_ocsf_event(sys_ev, seed=1401, capture_id="step1_t")
+
+    panda_blob = json.dumps(s_panda, sort_keys=True)
+    attack_blob = json.dumps(s_attack, sort_keys=True)
+    sys_blob = json.dumps(s_sys, sort_keys=True)
+
+    assert s_panda["actor"]["user"]["name"] == "CORP-M14\\Administrator"
+    assert "PANDALAB" not in panda_blob
+    assert "ATTACKRANGE" not in panda_blob
+    assert "CORP-M14\\Administrator" in s_panda["process"]["cmd_line"]
+    assert s_panda["process"]["cmd_line"].count("CORP-M14\\Administrator") == 2
+
+    assert s_attack["actor"]["user"]["name"] == "CORP-M14\\Administrator"
+    assert "ATTACKRANGE" not in attack_blob
+
+    assert s_sys["actor"]["user"]["name"] == "NT AUTHORITY\\SYSTEM"
+    assert 'NT AUTHORITY\\SYSTEM' in s_sys["process"]["cmd_line"]
+    assert "NT CORP-M14" not in sys_blob
+    for banned in ("S-1-5-21-", "S-1-5-80-", "S-1-5-87-"):
+        assert banned not in sys_blob
+    for flag in ("--d3 <SID>", "--d4 <SID>", "--s80 <SID>", "--s87 <SID>"):
+        assert flag in s_sys["process"]["cmd_line"]
+    for wk in ("S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"):
+        assert wk in s_sys["process"]["cmd_line"]
+
 
 

@@ -529,8 +529,8 @@ def test_auditor_cli_strict_and_locked_test_refusal(
     assert rc_refused == 2
     assert "refusing to open locked holdout" in capsys.readouterr().err
 
-    # Strict exit code 1 on failing gate.
-    splits["train"][0]["text"] += " sid=S-1-5-18"
+    # Strict exit code 1 on failing gate (non-well-known SID).
+    splits["train"][0]["text"] += " sid=S-1-5-80-12345-67890"
     bad_tr = tmp_path / "bad_train.jsonl"
     bad_tr.write_text(
         "\n".join(json.dumps(r) for r in splits["train"]) + "\n", encoding="utf-8"
@@ -539,3 +539,34 @@ def test_auditor_cli_strict_and_locked_test_refusal(
         ["--split", f"train={bad_tr}", "--split", f"val={va_path}", "--strict"]
     )
     assert rc_fail == 1
+
+
+def test_auditor_gate2_well_known_sids_info_only_vs_non_well_known_fail() -> None:
+    clean = _build_clean_splits()
+    clean["train"][0]["text"] += " sid=S-1-5-18"
+    clean["train"][1]["text"] += " sid=S-1-5-19"
+    clean["train"][2]["text"] += " sid=S-1-5-20"
+    clean["train"][3]["text"] += " sid=S-1-5-32-544"
+    clean["train"][4]["ocsf_event"]["actor"]["user"]["name"] = "CORP-M14\\Administrator"
+    clean["train"][5]["ocsf_event"]["actor"]["user"]["name"] = "NT AUTHORITY\\SYSTEM"
+    res_clean = auditor.audit_ocsf_splits(clean)
+    g2_clean = res_clean["gates"]["gate_2_pii_sid_ip_scrub"]
+    assert g2_clean["passed"] is True
+    assert g2_clean["sid_hits"] == 0
+    assert g2_clean["lab_username_hits"] == 0
+    assert g2_clean["well_known_sid_info_hits"] >= 4
+
+    for bad_token in (
+        "S-1-5-21-1-2-3",
+        "S-1-5-21-1-2-3-500",
+        "S-1-5-80-1-2",
+        "S-1-5-87-1-2",
+        "PANDALAB\\Administrator",
+        "ATTACKRANGE\\Administrator",
+    ):
+        dirty = _build_clean_splits()
+        dirty["train"][0]["text"] += f" {bad_token}"
+        res_dirty = auditor.audit_ocsf_splits(dirty)
+        assert (
+            res_dirty["gates"]["gate_2_pii_sid_ip_scrub"]["passed"] is False
+        ), f"Expected Gate 2 failure for {bad_token!r}"

@@ -166,7 +166,21 @@ _IPV4_RE = re.compile(
 _EMAIL_RE = re.compile(
     r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"
 )
-_DOMAIN_SID_RE = re.compile(r"\bS-1-5-21-\d+-\d+-\d+-(\d+)\b", re.IGNORECASE)
+_WELL_KNOWN_SID_RE = re.compile(
+    r"^S-1-5-(?:18|19|20|32(?:-\d+)*)$", re.IGNORECASE
+)
+_WINDOWS_SID_RE = re.compile(
+    r"\bS-1-(?:5-\d+(?:-\d+)*|[0-4]-\d+(?:-\d+)*)\b", re.IGNORECASE
+)
+
+
+def _replace_non_well_known_sid(match: re.Match[str]) -> str:
+    sid = match.group(0)
+    if _WELL_KNOWN_SID_RE.fullmatch(sid) is not None:
+        return sid
+    return "<SID>"
+
+
 _FQDN_RE = re.compile(
     r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}\b"
 )
@@ -200,6 +214,18 @@ def _inside_registry_path(text: str, pos: int) -> bool:
         last_delim = m.end()
     segment = prefix[last_delim:]
     return bool(_REGISTRY_HIVE_RE.search(segment))
+
+
+def _is_preserved_authority_prefix(text: str, pos: int, dom: str) -> bool:
+    """Protect multi-word built-in Windows authorities when matching the last word."""
+    dom_up = dom.upper()
+    prefix_up = text[:pos].upper()
+    return (
+        (dom_up == "AUTHORITY" and prefix_up.endswith("NT "))
+        or (dom_up == "SERVICE" and prefix_up.endswith("NT "))
+        or (dom_up == "MANAGER" and prefix_up.endswith("WINDOW "))
+        or (dom_up == "HOST" and prefix_up.endswith("FONT DRIVER "))
+    )
 _SAFE_PATH_SEGMENTS: frozenset[str] = frozenset(
     {
         "windows", "system32", "syswow64", "program files", "programdata",
@@ -1119,8 +1145,17 @@ class IdentifierScrubber:
             return cleaned
         if "\\" in cleaned:
             domain, user = cleaned.split("\\", 1)
-            if domain.upper() == "NT AUTHORITY" or user.lower() in _SAFE_USERNAMES:
+            dom_up = domain.upper()
+            if dom_up in {
+                "NT AUTHORITY",
+                "NT SERVICE",
+                "BUILTIN",
+                "WINDOW MANAGER",
+                "FONT DRIVER HOST",
+            }:
                 return cleaned
+            if user.lower() in _SAFE_USERNAMES:
+                return f"CORP-M14\\{user}"
             return f"CORP-M14\\acct-{self._digest('user', user.lower())[:6]}"
         return f"acct-{self._digest('user', low)[:6]}"
 
@@ -1146,9 +1181,7 @@ class IdentifierScrubber:
         if not text:
             return text
         out = _EMAIL_RE.sub(lambda m: self.map_email(m.group(0)), text)
-        out = _DOMAIN_SID_RE.sub(
-            lambda m: f"S-1-5-21-0000000000-0000000000-0000000000-{m.group(1)}", out
-        )
+        out = _WINDOWS_SID_RE.sub(_replace_non_well_known_sid, out)
         out = _IPV4_RE.sub(lambda m: self.map_ip(m.group(0)), out)
         out = _USERS_PATH_RE.sub(
             lambda m: (
@@ -1168,19 +1201,24 @@ class IdentifierScrubber:
             lambda m: f"{m.group(1)}REDACTED_{self._digest('cred', m.group(2).lower())[:8]}",
             out,
         )
-        out = _DOMAIN_USER_RE.sub(
-            lambda m: (
-                m.group(0)
-                if _inside_registry_path(out, m.start())
-                or m.group(1).lower() in _SAFE_PATH_SEGMENTS
-                or m.group(2).lower() in _SAFE_PATH_SEGMENTS
-                or m.group(1).lower().endswith(":")
-                or m.group(2).lower() in _SAFE_USERNAMES
-                or "." in m.group(2)
-                else f"CORP-M14\\{self.map_user(m.group(2))}"
-            ),
-            out,
-        )
+
+        def _replace_domain_user(m: re.Match[str]) -> str:
+            dom = m.group(1)
+            usr = m.group(2)
+            if (
+                _inside_registry_path(out, m.start())
+                or _is_preserved_authority_prefix(out, m.start(), dom)
+                or dom.lower() in _SAFE_PATH_SEGMENTS
+                or usr.lower() in _SAFE_PATH_SEGMENTS
+                or dom.lower().endswith(":")
+                or "." in usr
+            ):
+                return m.group(0)
+            if usr.lower() in _SAFE_USERNAMES:
+                return f"CORP-M14\\{usr}"
+            return f"CORP-M14\\{self.map_user(usr)}"
+
+        out = _DOMAIN_USER_RE.sub(_replace_domain_user, out)
         if self._known_user_re is not None:
             out = self._known_user_re.sub(lambda m: self.map_user(m.group(0)), out)
         if self._dotted_host_re is not None:
