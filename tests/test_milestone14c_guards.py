@@ -406,6 +406,7 @@ def _build_clean_splits() -> dict[str, list[dict[str, Any]]]:
             group_hash=f"tr-grp-{i:03d}",
             day=day,
             event_code=ecode,
+            extra_text=f"op_tr_{chr(97 + i % 26)}_{chr(97 + (i // 26) % 26)}",
         )
         train.append(row)
     for i in range(40, 60):
@@ -418,6 +419,7 @@ def _build_clean_splits() -> dict[str, list[dict[str, Any]]]:
             group_hash=f"va-grp-{i:03d}",
             day=day,
             event_code=ecode,
+            extra_text=f"op_va_{chr(97 + i % 26)}_{chr(97 + (i // 26) % 26)}",
         )
         val.append(row)
     return {"train": train, "val": val}
@@ -431,12 +433,9 @@ def test_auditor_clean_dataset_passes_all_5_gates() -> None:
         assert gres["passed"] is True, f"{gname} unexpectedly failed: {gres}"
     assert report["gates"]["gate_3_timestamp_separability"]["separability_auc"] <= 0.65
     assert report["gates"]["gate_4_metadata_source_auc"]["roc_auc"] <= 0.60
-    assert (
-        report["gates"]["gate_5_split_leak_and_token_caps"][
-            "cross_split_group_overlap_count"
-        ]
-        == 0
-    )
+    g5 = report["gates"]["gate_5_split_leak_and_token_caps"]
+    assert g5["cross_split_group_overlap_count"] == 0
+    assert g5["cross_split_masked_template_overlap_count"] == 0
 
 
 def test_auditor_catches_each_individual_gate_failure() -> None:
@@ -570,3 +569,37 @@ def test_auditor_gate2_well_known_sids_info_only_vs_non_well_known_fail() -> Non
         assert (
             res_dirty["gates"]["gate_2_pii_sid_ip_scrub"]["passed"] is False
         ), f"Expected Gate 2 failure for {bad_token!r}"
+
+
+def test_auditor_gate5_masked_template_overlap_fail_and_pass() -> None:
+    clean = _build_clean_splits()
+    res_clean = auditor.audit_ocsf_splits(clean)
+    g5_clean = res_clean["gates"]["gate_5_split_leak_and_token_caps"]
+    assert g5_clean["passed"] is True
+    assert g5_clean["cross_split_group_overlap_count"] == 0
+    assert g5_clean["cross_split_masked_template_overlap_count"] == 0
+
+    # Clone a train event into val with brand-new group/record/event/prompt hashes
+    # and mutated volatile capture fields (timestamp, PID, IP, host, scrubbed user).
+    dirty = _build_clean_splits()
+    src_ev = json.loads(json.dumps(dirty["train"][0]["ocsf_event"]))
+    src_ev["time"] = "2026-12-28T23:59:59.000Z"
+    src_ev["device"]["hostname"] = "node-deadbeef.m14-env.invalid"
+    src_ev["device"]["ip"] = "203.0.113.99"
+    src_ev["actor"]["user"]["name"] = "CORP-M14\\acct-cafe99"
+    src_ev["dst_endpoint"]["ip"] = "192.0.2.201"
+    src_ev["process"]["pid"] = 9876
+    dirty["val"][0]["ocsf_event"] = src_ev
+    dirty["val"][0]["split_group_hash"] = "va-grp-unique-cloned"
+    dirty["val"][0]["group_id"] = "va-grp-unique-cloned"
+    dirty["val"][0]["record_id"] = "rec-val-unique-cloned"
+    dirty["val"][0]["ocsf_event_sha256"] = "f" * 64
+    dirty["val"][0]["prompt_sha256"] = "e" * 64
+
+    res_dirty = auditor.audit_ocsf_splits(dirty)
+    g5_dirty = res_dirty["gates"]["gate_5_split_leak_and_token_caps"]
+    assert g5_dirty["passed"] is False
+    assert g5_dirty["cross_split_group_overlap_count"] == 0
+    assert g5_dirty["cross_split_masked_template_overlap_count"] == 1
+    assert g5_dirty["pairwise_masked_template_overlaps"] == {"train<->val": 1}
+

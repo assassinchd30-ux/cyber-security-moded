@@ -649,12 +649,22 @@ def _row_token_text(row: Mapping[str, Any]) -> str:
     return ""
 
 
+def _compute_event_template_hash(ocsf_event: Mapping[str, Any]) -> str:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from data.fetch_m14_real_telemetry import masked_template_hash
+
+    return masked_template_hash(ocsf_event)
+
+
 def gate_5_split_leak_and_token_caps(
     splits: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> dict[str, Any]:
-    """Gate 5: Zero cross-split group leaks + 512/1024 token overflow report."""
+    """Gate 5: Zero cross-split group & masked-template leaks + 512/1024 token caps."""
     split_names = sorted(splits.keys())
     group_sets: dict[str, set[str]] = {}
+    template_sets: dict[str, set[str]] = {}
     info_sets: dict[str, dict[str, set[str]]] = {
         k: {} for k in ("record_id", "ocsf_event_sha256", "prompt_sha256")
     }
@@ -664,6 +674,7 @@ def gate_5_split_leak_and_token_caps(
     for sname in split_names:
         rows = splits[sname]
         gset: set[str] = set()
+        tset: set[str] = set()
         for bucket in info_sets.values():
             bucket[sname] = set()
         stoks: list[int] = []
@@ -671,12 +682,16 @@ def gate_5_split_leak_and_token_caps(
             gid = str(row.get("split_group_hash") or row.get("group_id") or "").strip()
             if gid:
                 gset.add(gid)
+            ev = row.get("ocsf_event")
+            if isinstance(ev, Mapping):
+                tset.add(_compute_event_template_hash(ev))
             for k in info_sets:
                 val = str(row.get(k, "")).strip()
                 if val:
                     info_sets[k][sname].add(val)
             stoks.append(_estimate_tokens(_row_token_text(row)))
         group_sets[sname] = gset
+        template_sets[sname] = tset
         all_toks.extend(stoks)
         sorted_stoks = sorted(stoks)
         ov_512 = sum(1 for t in sorted_stoks if t > 512)
@@ -694,7 +709,9 @@ def gate_5_split_leak_and_token_caps(
         }
 
     group_overlaps: dict[str, int] = {}
+    template_overlaps: dict[str, int] = {}
     total_group_overlap = 0
+    total_template_overlap = 0
     info_overlaps: dict[str, dict[str, int]] = {k: {} for k in info_sets}
     for i, s1 in enumerate(split_names):
         for s2 in split_names[i + 1 :]:
@@ -702,6 +719,9 @@ def gate_5_split_leak_and_token_caps(
             ov = len(group_sets[s1] & group_sets[s2])
             group_overlaps[pair] = ov
             total_group_overlap += ov
+            t_ov = len(template_sets[s1] & template_sets[s2])
+            template_overlaps[pair] = t_ov
+            total_template_overlap += t_ov
             for k in info_sets:
                 info_overlaps[k][pair] = len(info_sets[k][s1] & info_sets[k][s2])
 
@@ -711,9 +731,11 @@ def gate_5_split_leak_and_token_caps(
     n_all = len(sorted_all)
     return {
         "gate": "gate_5_split_leak_and_token_caps",
-        "passed": total_group_overlap == 0,
+        "passed": total_group_overlap == 0 and total_template_overlap == 0,
         "cross_split_group_overlap_count": total_group_overlap,
         "pairwise_group_overlaps": group_overlaps,
+        "cross_split_masked_template_overlap_count": total_template_overlap,
+        "pairwise_masked_template_overlaps": template_overlaps,
         "informational_overlaps": info_overlaps,
         "token_caps_overall": {
             "count": n_all,

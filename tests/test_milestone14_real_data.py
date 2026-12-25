@@ -29,6 +29,7 @@ from data.fetch_m14_real_telemetry import (
     build_m14_dataset_from_captures,
     classify_real_event,
     has_attack_artifact,
+    masked_template_hash,
     parse_linux_auditd,
     parse_sysmon_xml_events,
     parse_zeek_tsv,
@@ -897,4 +898,197 @@ def test_scrubber_step1_lab_admin_domains_and_sid_policy() -> None:
         assert wk in s_sys["process"]["cmd_line"]
 
 
+def test_masked_template_hash_capture_independent_and_preserves_schema_codes() -> None:
+    ev_a = normalize_record(
+        {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "EventID": 1,
+            "UtcTime": "2026-10-01 08:15:22.123",
+            "Computer": "WORKSTATION10.example.local",
+            "User": "CORP-A\\alice",
+            "ProcessId": "4112",
+            "ParentProcessId": "512",
+            "ProcessGuid": "{11111111-2222-3333-4444-555555555555}",
+            "SourceIp": "192.0.2.10",
+            "DestinationIp": "198.51.100.20",
+            "DestinationPort": "443",
+            "Image": "C:\\Windows\\System32\\rundll32.exe",
+            "CommandLine": (
+                "rundll32.exe comsvcs.dll MiniDump 4112 C:\\Users\\alice\\dump.dmp full "
+                "--sid S-1-5-21-111-222-333-1001 --ptr 0x1a2b --ip6 2001:db8::1"
+            ),
+        }
+    )
+    ev_b = normalize_record(
+        {
+            "Channel": "Microsoft-Windows-Sysmon/Operational",
+            "EventID": 1,
+            "UtcTime": "2026-11-19 23:59:59.999",
+            "Computer": "WORKSTATION99.other.local",
+            "User": "CORP-B\\bob",
+            "ProcessId": "8844",
+            "ParentProcessId": "908",
+            "ProcessGuid": "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+            "SourceIp": "203.0.113.44",
+            "DestinationIp": "198.51.100.77",
+            "DestinationPort": "8443",
+            "Image": "C:\\Windows\\System32\\rundll32.exe",
+            "CommandLine": (
+                "rundll32.exe   comsvcs.dll MiniDump 8844 C:\\Users\\bob\\dump.dmp full "
+                "--sid <SID> --ptr 0xdeadbeef --ip6 2001:db8::2"
+            ),
+        }
+    )
+    scrub_a = scrub_ocsf_event(ev_a, seed=1401, capture_id="cap_alpha")
+    scrub_b = scrub_ocsf_event(ev_b, seed=1401, capture_id="cap_beta")
+    hash_a = masked_template_hash(scrub_a)
+    hash_b = masked_template_hash(scrub_b)
+    assert hash_a == hash_b
 
+    diff_class = json.loads(json.dumps(scrub_a))
+    diff_class["class_uid"] = int(diff_class["class_uid"]) + 1
+    assert masked_template_hash(diff_class) != hash_a
+
+    diff_code = json.loads(json.dumps(scrub_a))
+    diff_code["metadata"]["event_code"] = "13"
+    assert masked_template_hash(diff_code) != hash_a
+
+
+def test_build_m14_enforces_zero_cross_split_masked_template_overlap(
+    tmp_path: Path,
+) -> None:
+    captures: list[tuple[PublicCapture, list[Any]]] = []
+    for idx in range(9):
+        cap = _make_capture(f"tpl_cap_{idx}")
+        host = f"WORKSTATION{idx + 40}.theshire.local"
+        recs: list[Any] = [
+            # Repeated hostile template varying only by capture-salted user/host/PID/IP/ts.
+            {
+                "Channel": "Microsoft-Windows-Sysmon/Operational",
+                "EventID": 1,
+                "UtcTime": f"2026-11-02 0{idx}:01:00.000",
+                "Computer": host,
+                "User": f"THESHIRE\\repuser{idx}",
+                "ProcessId": str(3000 + idx),
+                "SourceIp": f"192.0.2.{10 + idx}",
+                "Image": "C:\\Windows\\System32\\rundll32.exe",
+                "CommandLine": (
+                    f"rundll32.exe comsvcs.dll MiniDump {3000 + idx} "
+                    f"C:\\Users\\repuser{idx}\\shared_lsass.dmp full"
+                ),
+            },
+            # Repeated benign template varying only by capture-salted user/host/PID/IP/ts.
+            {
+                "Channel": "Microsoft-Windows-Sysmon/Operational",
+                "EventID": 1,
+                "UtcTime": f"2026-11-02 0{idx}:02:00.000",
+                "Computer": host,
+                "User": f"THESHIRE\\repben{idx}",
+                "ProcessId": str(4000 + idx),
+                "SourceIp": f"198.51.100.{10 + idx}",
+                "Image": "C:\\Windows\\System32\\svchost.exe",
+                "CommandLine": (
+                    f"C:\\Windows\\System32\\svchost.exe -k netsvcs -p {4000 + idx} "
+                    f"C:\\Users\\repben{idx}\\cfg.ini"
+                ),
+            },
+            # Unique hostile and benign templates per capture so all 3 splits stay balanced.
+            {
+                "Channel": "Microsoft-Windows-Sysmon/Operational",
+                "EventID": 1,
+                "UtcTime": f"2026-11-02 0{idx}:03:00.000",
+                "Computer": host,
+                "User": "NT AUTHORITY\\SYSTEM",
+                "ProcessId": str(5000 + idx),
+                "Image": "C:\\Windows\\System32\\cmd.exe",
+                "CommandLine": f"cmd.exe /c reg save HKLM\\SAM C:\\Temp\\uniq_sam_{chr(97 + idx)}.save",
+            },
+            {
+                "Channel": "Microsoft-Windows-Sysmon/Operational",
+                "EventID": 7,
+                "UtcTime": f"2026-11-02 0{idx}:04:00.000",
+                "Computer": host,
+                "User": "NT AUTHORITY\\SYSTEM",
+                "ProcessId": str(6000 + idx),
+                "Image": "C:\\Windows\\System32\\svchost.exe",
+                "ImageLoaded": f"C:\\Windows\\System32\\uniq_lib_{chr(97 + idx)}.dll",
+                "Signed": "true",
+            },
+        ]
+        captures.append((cap, recs))
+
+    out_dir = tmp_path / "tpl_out"
+    manifest = build_m14_dataset_from_captures(
+        captures,
+        output_dir=out_dir,
+        replay_source_rows=_make_replay_rows(24),
+        seed=1401,
+        gold_target=4,
+        val_target=4,
+        min_gold_locked_test=4,
+        replay_share=0.4444,
+    )
+    dedup_meta = manifest["masked_template_dedup"]
+    assert dedup_meta["priority_order"] == ["gold_locked_test", "val", "train"]
+    assert dedup_meta["total_dropped"] > 0
+    assert manifest["reconciliation"]["cross_split_masked_template_dropped"] == dedup_meta["total_dropped"]
+    assert manifest["leakage_audit"]["masked_template_overlap_count"] == 0
+    assert manifest["leakage_audit"]["masked_template_pairwise_overlaps"] == {
+        "train_vs_val": 0,
+        "train_vs_gold": 0,
+        "val_vs_gold": 0,
+    }
+
+    splits: dict[str, list[dict[str, Any]]] = {}
+    for sname, fname in (
+        ("train", "m14_real_train.jsonl"),
+        ("val", "m14_real_val.jsonl"),
+        ("gold", "m14_gold_locked_test.jsonl"),
+    ):
+        splits[sname] = [
+            json.loads(line)
+            for line in (out_dir / fname).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    hashes = {
+        sname: {
+            masked_template_hash(r["ocsf_event"])
+            for r in rows
+            if isinstance(r.get("ocsf_event"), dict)
+        }
+        for sname, rows in splits.items()
+    }
+    assert not (hashes["train"] & hashes["val"])
+    assert not (hashes["train"] & hashes["gold"])
+    assert not (hashes["val"] & hashes["gold"])
+
+    # assert_zero_m14_leakage must catch a cloned template even with fresh group/record/event/prompt IDs.
+    cloned = json.loads(json.dumps(splits["gold"][0]))
+    cloned["record_id"] = "m14-tampered-clone-0001"
+    cloned["group_id"] = "grp-tampered-clone"
+    cloned["split_group_hash"] = "grp-tampered-clone"
+    cloned["finding_uid"] = "UID-TAMPERED-CLONE"
+    cloned["ocsf_event_sha256"] = "a" * 64
+    cloned["prompt_sha256"] = "b" * 64
+    cloned["ocsf_event"]["time"] = "2026-12-31T23:59:59.000Z"
+    cloned["ocsf_event"]["device"]["hostname"] = "node-deadbeef.m14-env.invalid"
+    if "ip" in cloned["ocsf_event"]["device"]:
+        cloned["ocsf_event"]["device"]["ip"] = "203.0.113.250"
+    if isinstance(cloned["ocsf_event"].get("process"), dict):
+        cloned["ocsf_event"]["process"]["pid"] = 9999
+    mutated_text = json.dumps(cloned["ocsf_event"], sort_keys=True, ensure_ascii=False)
+    cloned["text"] = mutated_text
+    cloned["messages"] = prepare_triage_messages(
+        [
+            {"role": "system", "content": "synthetic clone test"},
+            {"role": "user", "content": mutated_text},
+            {"role": "assistant", "content": cloned["messages"][-1]["content"]},
+        ]
+    )
+    with pytest.raises(AssertionError, match="masked_template_hash"):
+        assert_zero_m14_leakage(
+            train_rows=[cloned, *splits["train"]],
+            val_rows=splits["val"],
+            gold_rows=splits["gold"],
+            prior_refs={},
+        )

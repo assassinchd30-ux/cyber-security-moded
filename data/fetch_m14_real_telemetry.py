@@ -17,6 +17,7 @@ EVE JSON, Zeek JSON, and Linux `auditd` samples from Apache-2.0
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import io
 import ipaddress
@@ -1631,6 +1632,171 @@ def _behavioral_fingerprint(event: Mapping[str, Any]) -> str:
     return _sha256_text(json.dumps(key_obj, sort_keys=True))
 
 
+_TPL_ISO_TS_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b",
+    re.IGNORECASE,
+)
+_TPL_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_TPL_NODE_HOST_RE = re.compile(
+    r"(?i)\bnode-[0-9a-f]+\.m14-env\.invalid\b"
+)
+_TPL_SVC_DOMAIN_RE = re.compile(
+    r"(?i)\bsvc-[0-9a-f]+\.m14-ext\.invalid\b"
+)
+_TPL_ACCT_EMAIL_RE = re.compile(
+    r"(?i)\bacct-[0-9a-f]+@m14-env\.invalid\b"
+)
+_TPL_REDACTED_CRED_RE = re.compile(r"(?i)\bREDACTED_[0-9a-f]+\b")
+_TPL_USERS_SEG_RE = re.compile(r"(?i)(\\users\\)[^\\\s\"',;]+")
+_TPL_HOME_SEG_RE = re.compile(r"(?i)(/home/)[^/\s\"',;]+")
+_TPL_CORP_ACCT_RE = re.compile(r"(?i)(?:corp-m14|corp-domain)\\acct-[0-9a-f]+")
+_TPL_ACCT_RE = re.compile(r"(?i)\bacct-[0-9a-f]+\b")
+_TPL_IPV6_CAND_RE = re.compile(r"(?<![A-Za-z0-9:])[0-9a-fA-F:]{3,39}(?![A-Za-z0-9:])")
+_TPL_HEX_PREFIX_RE = re.compile(r"(?i)\b0x[0-9a-f]+\b")
+_TPL_LONG_HEX_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?=[0-9a-f]*\d)[0-9a-f]{8,}(?![A-Za-z0-9])"
+)
+_TPL_NUM_4PLUS_RE = re.compile(r"\b\d{4,}\b")
+_TPL_WS_RE = re.compile(r"\s+")
+
+_TPL_TIME_KEYS = frozenset({"time", "time_ms", "timestamp", "utctime", "utc_time", "original_time", "event_time"})
+_TPL_NUM_KEYS = frozenset(
+    {
+        "pid",
+        "ppid",
+        "tid",
+        "port",
+        "src_port",
+        "dst_port",
+        "bytes_in",
+        "bytes_out",
+        "size",
+        "process_id",
+        "parent_process_id",
+        "source_process_id",
+        "target_process_id",
+        "event_record_id",
+        "record_id",
+        "log_record_id",
+    }
+)
+_TPL_UUID_KEYS = frozenset(
+    {"process_guid", "parent_process_guid", "logon_guid", "source_process_guid", "target_process_guid"}
+)
+
+
+def _replace_ipv6_token(match: re.Match[str]) -> str:
+    candidate = match.group(0)
+    if "::" not in candidate and candidate.count(":") < 2:
+        return candidate
+    try:
+        ipaddress.IPv6Address(candidate)
+    except ipaddress.AddressValueError:
+        return candidate
+    return "<IP6>"
+
+
+def _mask_template_string(text: str) -> str:
+    out = _TPL_ISO_TS_RE.sub("<TS>", text)
+    out = _TPL_UUID_RE.sub("<UUID>", out)
+    out = _WINDOWS_SID_RE.sub("<SID>", out)
+    out = _TPL_NODE_HOST_RE.sub("<HOST>", out)
+    out = _TPL_SVC_DOMAIN_RE.sub("<DOMAIN>", out)
+    out = _TPL_ACCT_EMAIL_RE.sub("<EMAIL>", out)
+    out = _TPL_REDACTED_CRED_RE.sub("REDACTED_<CRED>", out)
+    out = _TPL_USERS_SEG_RE.sub(r"\1<USER>", out)
+    out = _TPL_HOME_SEG_RE.sub(r"\1<USER>", out)
+    out = _TPL_CORP_ACCT_RE.sub("<USER>", out)
+    out = _TPL_ACCT_RE.sub("<USER>", out)
+    out = _IPV4_RE.sub("<IP>", out)
+    out = _TPL_IPV6_CAND_RE.sub(_replace_ipv6_token, out)
+    out = _TPL_HEX_PREFIX_RE.sub("<HEX>", out)
+    out = _TPL_LONG_HEX_RE.sub("<HEX>", out)
+    out = _TPL_NUM_4PLUS_RE.sub("<NUM>", out)
+    return _TPL_WS_RE.sub(" ", out).strip()
+
+
+def _mask_template_value(value: Any, path: tuple[str, ...] = ()) -> Any:
+    if path in {("class_uid",), ("metadata", "event_code")}:
+        return copy.deepcopy(value)
+
+    if isinstance(value, Mapping):
+        masked_map: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            k = str(raw_k)
+            kl = k.lower()
+            sub_path = (*path, kl)
+            if sub_path in {("class_uid",), ("metadata", "event_code")}:
+                masked_map[k] = copy.deepcopy(raw_v)
+            elif kl in _TPL_TIME_KEYS and raw_v not in (None, ""):
+                masked_map[k] = "<TS>"
+            elif sub_path in {
+                ("device", "hostname"),
+                ("src_endpoint", "hostname"),
+                ("dst_endpoint", "hostname"),
+            } and raw_v not in (None, ""):
+                masked_map[k] = "<HOST>"
+            elif sub_path in {
+                ("device", "ip"),
+                ("src_endpoint", "ip"),
+                ("dst_endpoint", "ip"),
+            } and raw_v not in (None, ""):
+                masked_map[k] = "<IP>"
+            elif sub_path in {("actor", "user", "name")} and raw_v not in (None, ""):
+                masked_map[k] = "<USER>"
+            elif sub_path in {("actor", "user", "uid")} and raw_v not in (None, ""):
+                masked_map[k] = "<SID>"
+            elif (
+                sub_path
+                in {
+                    ("process", "uid"),
+                    ("process", "parent_process", "uid"),
+                    ("finding_info", "uid"),
+                }
+                or kl in _TPL_UUID_KEYS
+            ) and raw_v not in (None, ""):
+                masked_map[k] = "<UUID>"
+            elif kl in _TPL_NUM_KEYS and raw_v not in (None, "") and not isinstance(raw_v, bool):
+                masked_map[k] = "<NUM>"
+            else:
+                masked_map[k] = _mask_template_value(raw_v, sub_path)
+        return masked_map
+
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        items = [_mask_template_value(item, (*path, "[]")) for item in value]
+        if path == ("entities",):
+            deduped = {
+                json.dumps(item, sort_keys=True, ensure_ascii=False): item
+                for item in items
+            }
+            return [deduped[k] for k in sorted(deduped)]
+        return items
+
+    if isinstance(value, str):
+        return _mask_template_string(value)
+
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 1000:
+        return "<NUM>"
+
+    return value
+
+
+def masked_template_hash(ocsf_event: Mapping[str, Any]) -> str:
+    """Compute a deterministic, capture-independent SHA-256 template hash for an OCSF event.
+
+    Masks timestamps, UUIDs/GUIDs, `<SID>`/Windows SIDs, capture-salted scrubbed
+    host/domain/user/email/credential tokens, IPv4/IPv6 addresses, volatile hex
+    IDs, and dynamic numeric IDs (PIDs, ports, 4+ digit numbers) while keeping
+    `class_uid` and `metadata.event_code` verbatim.
+    """
+    masked = _mask_template_value(dict(ocsf_event))
+    canonical = json.dumps(masked, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return _sha256_text(canonical)
+
+
 def _render_neutral_prompt(event: Mapping[str, Any], source_stream: str) -> str:
     rendered = dict(event)
     rendered["severity_id"] = 2
@@ -1842,6 +2008,33 @@ def assert_zero_m14_leakage(
     _assert_disjoint("m14_real_train", tr_dims, "m14_gold_locked_test", go_dims)
     _assert_disjoint("m14_real_val", va_dims, "m14_gold_locked_test", go_dims)
 
+    def _collect_tpl_hashes(rows: Sequence[Mapping[str, Any]]) -> set[str]:
+        return {
+            masked_template_hash(r["ocsf_event"])
+            for r in rows
+            if isinstance(r.get("ocsf_event"), Mapping)
+        }
+
+    tr_tpl = _collect_tpl_hashes(train_rows)
+    va_tpl = _collect_tpl_hashes(val_rows)
+    go_tpl = _collect_tpl_hashes(gold_rows)
+    tpl_pairwise = {
+        "train_vs_val": len(tr_tpl & va_tpl),
+        "train_vs_gold": len(tr_tpl & go_tpl),
+        "val_vs_gold": len(va_tpl & go_tpl),
+    }
+    for pair_name, left_name, right_name, left_set, right_set in (
+        ("train_vs_val", "m14_real_train", "m14_real_val", tr_tpl, va_tpl),
+        ("train_vs_gold", "m14_real_train", "m14_gold_locked_test", tr_tpl, go_tpl),
+        ("val_vs_gold", "m14_real_val", "m14_gold_locked_test", va_tpl, go_tpl),
+    ):
+        if tpl_pairwise[pair_name] > 0:
+            sample = min(left_set & right_set)
+            raise AssertionError(
+                f"Zero-leakage violation (masked_template_hash) between {left_name} and "
+                f"{right_name}: {tpl_pairwise[pair_name]} overlap(s), e.g. {sample!r}"
+            )
+
     checked_counts: dict[str, int] = {}
     for ref_name, ref_rows in prior_refs.items():
         checked_counts[ref_name] = len(ref_rows)
@@ -1858,6 +2051,8 @@ def assert_zero_m14_leakage(
     return {
         "zero_leakage_verified": True,
         "overlap_count": 0,
+        "masked_template_overlap_count": 0,
+        "masked_template_pairwise_overlaps": tpl_pairwise,
         "replay_ancestors_allowed": sorted(allow_replay_from_names),
         "dimensions_checked": [
             "split_group_hash/group_id",
@@ -1865,6 +2060,7 @@ def assert_zero_m14_leakage(
             "finding_uid",
             "ocsf_event_sha256",
             "prompt_sha256",
+            "masked_template_hash",
         ],
         "prior_refs_checked": checked_counts,
     }
@@ -2216,12 +2412,41 @@ def build_m14_dataset_from_captures(
     gold_sel = _select_balanced_from_groups(
         group_pools, gold_g, per_class_limit=gold_target // 2, seed=seed_int + 1
     )
+    gold_tpl_hashes = {masked_template_hash(ev) for _, _, ev, _ in gold_sel}
+
+    val_dropped_vs_gold = 0
+    val_pools: dict[str, dict[str, list[tuple[PublicCapture, dict[str, Any]]]]] = {}
+    for gid in val_g:
+        val_pools[gid] = {"high_priority_alert": [], "routine_benign": []}
+        for lbl in ("high_priority_alert", "routine_benign"):
+            for cap, ev in group_pools[gid][lbl]:
+                if masked_template_hash(ev) in gold_tpl_hashes:
+                    val_dropped_vs_gold += 1
+                else:
+                    val_pools[gid][lbl].append((cap, ev))
     val_sel = _select_balanced_from_groups(
-        group_pools, val_g, per_class_limit=val_target // 2, seed=seed_int + 2
+        val_pools, val_g, per_class_limit=val_target // 2, seed=seed_int + 2
     )
+    val_tpl_hashes = {masked_template_hash(ev) for _, _, ev, _ in val_sel}
+
+    train_dropped_vs_gold = 0
+    train_dropped_vs_val = 0
+    train_pools: dict[str, dict[str, list[tuple[PublicCapture, dict[str, Any]]]]] = {}
+    for gid in train_g:
+        train_pools[gid] = {"high_priority_alert": [], "routine_benign": []}
+        for lbl in ("high_priority_alert", "routine_benign"):
+            for cap, ev in group_pools[gid][lbl]:
+                th = masked_template_hash(ev)
+                if th in gold_tpl_hashes:
+                    train_dropped_vs_gold += 1
+                elif th in val_tpl_hashes:
+                    train_dropped_vs_val += 1
+                else:
+                    train_pools[gid][lbl].append((cap, ev))
     train_sel = _select_balanced_from_groups(
-        group_pools, train_g, per_class_limit=None, seed=seed_int + 3
+        train_pools, train_g, per_class_limit=None, seed=seed_int + 3
     )
+    reserved_tpl_hashes = gold_tpl_hashes | val_tpl_hashes
 
     if len(gold_sel) < min_gold_locked_test:
         raise ValueError(
@@ -2281,14 +2506,21 @@ def build_m14_dataset_from_captures(
         r_dims = _extract_dims(ref_rows)
         for dim_k, dim_set in disallowed_replay_dims.items():
             dim_set.update(r_dims[dim_k])
-    eligible_replay_rows = [
-        r
-        for r in replay_source_rows
-        if not any(
+    replay_dropped_vs_reserved = 0
+    eligible_replay_rows: list[Mapping[str, Any]] = []
+    for r in replay_source_rows:
+        if any(
             _extract_dims([r])[dim_k] & disallowed_replay_dims[dim_k]
             for dim_k in disallowed_replay_dims
-        )
-    ]
+        ):
+            continue
+        if (
+            isinstance(r.get("ocsf_event"), Mapping)
+            and masked_template_hash(r["ocsf_event"]) in reserved_tpl_hashes
+        ):
+            replay_dropped_vs_reserved += 1
+            continue
+        eligible_replay_rows.append(r)
 
     # Compute exact balanced even replay count matching requested replay_share in [0.40, 0.50].
     high_replay_avail = sum(
@@ -2402,6 +2634,25 @@ def build_m14_dataset_from_captures(
             "reconciled": total_input == total_norm + total_rejected,
             "ambiguous_dropped": total_ambiguous,
             "duplicate_dropped": total_dupes,
+            "cross_split_masked_template_dropped": (
+                val_dropped_vs_gold
+                + train_dropped_vs_gold
+                + train_dropped_vs_val
+                + replay_dropped_vs_reserved
+            ),
+        },
+        "masked_template_dedup": {
+            "priority_order": ["gold_locked_test", "val", "train"],
+            "val_dropped_vs_gold": val_dropped_vs_gold,
+            "train_dropped_vs_gold": train_dropped_vs_gold,
+            "train_dropped_vs_val": train_dropped_vs_val,
+            "replay_dropped_vs_gold_or_val": replay_dropped_vs_reserved,
+            "total_dropped": (
+                val_dropped_vs_gold
+                + train_dropped_vs_gold
+                + train_dropped_vs_val
+                + replay_dropped_vs_reserved
+            ),
         },
         "train": train_summary,
         "val": val_summary,
