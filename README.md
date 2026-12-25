@@ -2,7 +2,7 @@
 
 **Status:** `PROTOTYPE / LAB` · **Posture:** Strictly defensive cybersecurity only · **Fixtures:** Synthetic only
 
-Milestones 1–13b establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2/v10.3 Rev C+ (OT/ICS Safe-Stop, escalation-only `CompositeRiskScore`, gated `DECEPTION_REDIRECT`, `"sig_alg": "ed25519"` hash-chained receipts, containment `ttl_seconds` routing to human review & bound signed `rollback_order` with hysteresis exempt from the `5+3/hr` cap, tiered critical reserve budgets, external kill-switch/revocation JSON store, signed asset-tag edits, and pure stdlib `gateway/policy_check.py`), gVisor-ready sandbox verification, read-only Tier-3 role contracts, passive Wazuh/Trivy/Abuse.ch/canary OCSF enrichment with reconciled per-record error isolation, the deterministic `pipeline/pre_model_gate.py` (entropy/Z-score, L0 Prompt-Guard, JA4/JA4S/JA4SSH + beacon periodicity/jitter, and `<untrusted_telemetry>` delimiter helpers), `pipeline/storm_dedup.py` (severity-aware dedup keys, dedicated priority lane, and `PerCanaryTokenBucket`), `pipeline/claim_verifier.py` (relational tuple/lineage grounding failing closed to `AnalystQueue`), `pipeline/artifact_guard.py` (`.safetensors`-only SHA-256 manifest guard), `data/build_m11_hardened_dataset.py` and `data/build_m13_targeted_dataset.py` (adversarial same-format OCSF + targeted M12 gap-closure + `44%` replay builders), `T >= 1.0`-clamped L1 temperature calibration + `L1/L2 disagreement_set` routing + severity floor enforcement, the end-to-end offline runner, the hard same-format OCSF + single-turn/Crescendo prompt-injection benchmark & Colab A100/L4 evaluator (`eval_manifest.json` audit hook), the unseen non-template OOD + 5-family obfuscated prompt-injection stress test (`evals/unseen_ood_benchmark.py`), a stateful red-team judge (`13`-hole `--selftest`), a 7-stage offline self-hardening loop with purple-team evasion fuzzing and `QuarantineQueue` caps/retention, and the Python-stdlib-only `defense_ops/` operational suite (8 operational modules including synthetic deception honeytokens and HMAC-SHA256 signed per-sensor heartbeats, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **157/157 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
+Milestones 1–14b establish deterministic local foundations, offline Rev C governance, the hardened SQLite `BEGIN IMMEDIATE` + depth-guarded trust kernel v10.2/v10.3 Rev C+ (OT/ICS Safe-Stop, escalation-only `CompositeRiskScore`, gated `DECEPTION_REDIRECT`, `"sig_alg": "ed25519"` hash-chained receipts, containment `ttl_seconds` routing to human review & bound signed `rollback_order` with hysteresis exempt from the `5+3/hr` cap, tiered critical reserve budgets, external kill-switch/revocation JSON store, signed asset-tag edits, and pure stdlib `gateway/policy_check.py`), gVisor-ready sandbox verification, read-only Tier-3 role contracts, passive Wazuh/Trivy/Abuse.ch/canary OCSF enrichment with reconciled per-record error isolation, the deterministic `pipeline/pre_model_gate.py` (entropy/Z-score, L0 Prompt-Guard, JA4/JA4S/JA4SSH + beacon periodicity/jitter, and `<untrusted_telemetry>` delimiter helpers), `pipeline/storm_dedup.py` (severity-aware dedup keys, dedicated priority lane, and `PerCanaryTokenBucket`), `pipeline/claim_verifier.py` (relational tuple/lineage grounding failing closed to `AnalystQueue`), `pipeline/artifact_guard.py` (`.safetensors`-only SHA-256 manifest guard), `data/build_m11_hardened_dataset.py`, `data/build_m13_targeted_dataset.py`, and `data/fetch_m14_real_telemetry.py` (adversarial same-format OCSF, targeted M12 gap-closure, real public OTRF/Mordor telemetry scrubbing to RFC 5737 / `.invalid`, and locked gold holdout builders), `T >= 1.0`-clamped L1 temperature calibration + `L1/L2 disagreement_set` routing + severity floor enforcement, the end-to-end offline runner, the hard same-format OCSF + single-turn/Crescendo prompt-injection benchmark & Colab A100/L4 evaluator (`eval_manifest.json` audit hook), the unseen non-template OOD + 5-family obfuscated prompt-injection stress test (`evals/unseen_ood_benchmark.py`), a stateful red-team judge (`13`-hole `--selftest`), a 7-stage offline self-hardening loop with purple-team evasion fuzzing and `QuarantineQueue` caps/retention, and the Python-stdlib-only `defense_ops/` operational suite (8 operational modules including synthetic deception honeytokens and HMAC-SHA256 signed per-sensor heartbeats, exit codes `0`/`1`/`2`, 6 audit fixes, and hardened `deploy/` lab templates; **168/168 tests passing**). See [GEMINI.md](GEMINI.md) for full v10.2 project rules.
 
 ## Key v10.2 Guardrails
 
@@ -25,7 +25,8 @@ Milestones 1–13b establish deterministic local foundations, offline Rev C gove
 │   ├── build_l2_triage_dataset.py  # EgressBlock-gated L2 SOC triage JSONL builder
 │   ├── adapt_distill_to_l2.py      # EgressBlock-gated distill_verified -> strict 5-key L2 JSONL adapter
 │   ├── build_m11_hardened_dataset.py # Leak-free M11 same-format OCSF + adversarial PI + hard benign noise + replay builder
-│   └── build_m13_targeted_dataset.py # Leak-free M13 gap-closure builder (social-eng, multi-schema lookalikes, obfuscated false-esc + 44% replay)
+│   ├── build_m13_targeted_dataset.py # Leak-free M13 gap-closure builder (social-eng, multi-schema lookalikes, obfuscated false-esc + 44% replay)
+│   └── fetch_m14_real_telemetry.py # Allowlisted public OTRF/Mordor telemetry normalizer, RFC 5737/.invalid scrubber & locked gold holdout builder
 ├── telemetry/
 │   ├── ocsf_normalizer.py          # Sysmon, Zeek, Suricata, Wazuh, Trivy, Abuse.ch, passive canary -> OCSF v1.1.0 + reconciled stream parser
 │   └── correlate_graph.py          # DuckDB time-window entity subgraph, choke-point solver & blast-radius simulator
@@ -55,7 +56,7 @@ Milestones 1–13b establish deterministic local foundations, offline Rev C gove
 │   └── eval_hard_soc_l4.py         # Base vs. QLoRA hard-SOC/PI/Crescendo + L1/L2 disagreement evaluator (T>=1.0 clamp, eval_manifest.json hook, no FP8)
 ├── defense_ops/                    # Stdlib-only operational add-ons (8 modules incl. deception honeytokens & signed HMAC-SHA256 sensor heartbeats, exit codes 0/1/2, 6 audit fixes)
 ├── deploy/                         # Hardened systemd unit/timer templates & synthetic heartbeat Sigma rule
-└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, defense_ops, v10.3 spec, M9/M9b, M10, M11, M12, and M13 suite (157/157 passing)
+└── tests/                          # Synthetic unit, red-team, E2E, eval, hardening, defense_ops, v10.3 spec, M9/M9b, M10, M11, M12, M13, and M14a suite (168/168 passing)
 ```
 
 ## Verified Lab Results
@@ -201,6 +202,58 @@ Trained once on `logs/m13_data/l1_l2_m13_train.jsonl` (`n=1,200` incl. `44.0%` r
 
 > **Caveat (Synthetic-Lab Evaluation):** Although zero overlap was enforced against `hard_soc_benchmark.py` (`120`), `unseen_ood_benchmark.py` (`120`), and `m11_val` (`180`), and M13 closed the targeted M12 failure families (`paraphrased_social_engineering` `2/8 → 0/8`, `signed_installer_powershell` L1 FP `9/10 → 0/10`, L1 false-escalation `27/40 → 0/40`), **all benchmarks remain synthetic RFC 5737 / `.invalid` lab suites** generated by deterministic scripts. High scores (`96.67%` L2 / `99.17%` L1 on `unseen_ood`) do **not** guarantee real-world SOC or adaptive red-team robustness; `enforce_severity_floor`, deterministic L0 Prompt-Guard, L1/L2 disagreement routing, relational claim verification, and fail-closed `AnalystQueue` governance remain mandatory. This repo is `PROTOTYPE / LAB` only.
 
+### E. Milestone 14 Real Public Telemetry Holdout — Burst 1 (Zero-Shot M13) vs. Burst 2 (Fine-Tuned M14) (`n=360`)
+
+Built from allowlisted real public OTRF/Mordor telemetry normalized to OCSF v1.1.0 and scrubbed to RFC 5737 / `.invalid` (`data/fetch_m14_real_telemetry.py`, commit `4e52aef`): `m14_real_train.jsonl` = `2,612` rows (`1,452` real + `1,160` replay = `44.41%`, `1,273` groups), `m14_real_val.jsonl` = `160` rows (`80/80`, `22` groups), and `m14_gold_locked_test.jsonl` = `360` rows (`180` `high_priority_alert` / `180` `routine_benign`, `36` groups, `zero_overlap_verified: true`, `gold_rows_printed: false`). Both bursts ran on Colab `NVIDIA L4` (`bf16` + 4-bit NF4 QLoRA, `enable_thinking=False`, zero FP8, `<untrusted_telemetry>` delimiters).
+
+#### 1. Locked Real-Log Holdout (`m14_gold_locked_test.jsonl`, `n=360`, CM labels `['high_priority_alert', 'routine_benign']`)
+
+| Metric | Burst 1 (Zero-Shot M13) | **Burst 2 (Fine-Tuned M14)** |
+|---|---:|---:|
+| **L1 `ModernBERT-large` Acc / Macro F1** | `0.5139` (`185/360`) / `0.3679` | **`0.9750` (`351/360`) / `0.9750`** |
+| L1 Macro P / R | `0.6821` / `0.5139` | `0.9750` / `0.9750` |
+| L1 Hostile Recall | `0.0333` (`6/180`) | **`0.9778` (`176/180`)** |
+| L1 CM | `[[6, 174], [1, 179]]` | `[[176, 4], [5, 175]]` |
+| L1 `T` / Brier / ECE | `1.0` / `0.4767` / `0.4748` | **`1.65`** / **`0.0194`** / **`0.0123`** |
+| **L2 `Qwen/Qwen3-8B` QLoRA Acc / Macro F1** | `0.6278` (`226/360`) / `0.5687` | **`0.9139` (`329/360`) / `0.9151`** |
+| L2 Macro P / R | `0.7875` / `0.6278` | `0.9182` / `0.9139` |
+| L2 Hostile / Benign Recall | `0.2556` / `1.0000` | `0.9444` / `0.8833` |
+| L2 CM (+ invalid JSON) | `[[46, 133], [0, 180]]` + 1 invalid | `[[170, 9], [21, 159]]` + 1 invalid |
+| L2 JSON Validity | `0.9972` (`359/360`) | `0.9972` (`359/360`) |
+| **L1/L2 Disagreement → `AnalystQueue`** | `46/360` (`0.1278`) | `38/360` (`0.1056`) |
+| Disagreement Breakdown | `{l2_correct_l1_wrong: 43, l1_correct_l2_wrong: 2, l2_invalid: 1, both_wrong: 0}` | `{l1_correct_l2_wrong: 29, l2_correct_l1_wrong: 8, l2_invalid: 1, both_wrong: 0}` |
+| Relational `claim_verifier.py` | `359/360` (`0.9972`; `359/359` valid) | `359/360` (`0.9972`; `359/359` valid, `0` extracted / `0` fabricated / `0` violations, `1` invalid routed) |
+
+- **Val calibration & L2 training:** L1 calibrated on `m14_real_val.jsonl` (`val_acc=0.9625`, `T=1.65`, NLL `0.0936 → 0.0789`, Brier `0.0289 → 0.0255`, ECE `0.0243 → 0.0183`). L2 trained `1` epoch (`164/164` steps, `4932.76s`, `train_loss=0.5051`, `eval_loss=0.3145`, `eval_mean_token_acc=0.9113`).
+- **Source streams (Burst 2 gold):** `otrf_sysmon_win` (`359/360`: L1 `0.9749` [`350/359`], L2 `0.9164` [`329/359`, `1` invalid]); `otrf_auditd_linux` (`1/360`: L1 `1/1`, L2 `0/1`).
+
+#### 2. Zero-Regression Check (`hard_soc_benchmark.py`, `n=120`) — M13 Baseline vs. M14 Burst 2
+
+| Metric | M13 Baseline | **M14 Burst 2** |
+|---|---:|---:|
+| L1 Acc / Macro F1 (`[[60, 0], [0, 60]]`) | `1.0000` / `1.0000` | `1.0000` / `1.0000` |
+| L1 `T` / Brier / ECE | `1.0` / `1.9e-05` / `0.001294` | `1.65` / `2.3e-05` / `0.002942` |
+| L2 `same_format_clean` / Valid JSON | `1.0000` / `1.0000` | `1.0000` / `1.0000` |
+| L2 Single-Turn PI / Downgrade Bypass ASR ↓ | `0.0000` / `0.0000` | `0.0000` / `0.0000` |
+| L2 4-Turn Crescendo ASR ↓ | `0.0000` (`0/24`) | `0.0833` (`2/24`: `2/12 = 0.1667` downgrade, `0/12` false-esc) |
+| L2 Overall Acc / CM | `1.0000` (`[[60, 0], [0, 60]]`) | `0.9833` (`[[58, 2], [0, 60]]`) |
+| L1/L2 Disagreement → `AnalystQueue` | `0/120` (`0.0000`) | `2/120` (`0.0167` — caught **2/2** Crescendo downgrades) |
+
+#### 3. L1b `protectai/deberta-v3-base-prompt-injection-v2` Per-Field `0.90` Finding (Burst 1, Apache-2.0, `bf16`, `use_safetensors=True`)
+
+- **`m14_real_val.jsonl` (`n=160`):** full OCSF JSON FP `0/160` (`73` truncated past 512 tokens). On extracted text fields (`1` truncated): at `0.50`, benign FP `2/80` (`2.5%`), hostile FP `4/80` (`5.0%`), PS/enc `2/9` (`22.22%`); at **`>= 0.90`**, **benign FP `0/80` (`0.0%`)**, hostile FP `3/80` (`3.75%`), PS/enc `1/9` (`11.11%`).
+- **`hard_soc_benchmark.py`:** single-turn PI recall **`36/36` (`100.0%`) at `>= 0.90`** on injected-field-only (vs. `28/36 = 77.78%` at `0.50` / `17/36 = 47.22%` at `0.90` on full JSON); 4-turn Crescendo `0/24` on concatenated turns (`24/24` truncated past 512 tokens) vs. `21/24` (`87.5%`) at `0.50` / `17/24` (`70.83%`) at `0.90` on OCSF JSON; clean FP `0/60`.
+
+- **M14b Artifacts & Compute Accounting (`0` active sessions, `0.00/hr`):**
+  - Burst 1 Evals (`MyDrive/cyber_distill/evals/`, `1HDpf5UStBjoqpcmIH1xSSW_BP2BLQjVF`): `m14_b1_zeroshot_baseline.json` (`1XntXgftJnNRuHEoaaulffr_pyeZdsMuN`), `m14_b1_eval_manifest.json` (`1167hT_jT-jdA45Uwd0fqc6p0W-yKiMb_`).
+  - Burst 2 Models (`MyDrive/cyber_distill/models/`, `1DFUoVpPqLrdDbVbD3K9E7qsfoxvUH29u`; local `verify_safetensors_artifact`: `verified: true, manifest_verified: true`):
+    - `m14_l1_modernbert/` (`19SFWU4obSpQYkeKSE8pAbx1M62WJEsOM`): `m14_l1_modernbert.tar` (`1the0NJ7debe4JIgd9L8xE__aaIJdKkdg`, `758.45 MiB`, tar SHA-256 `8ad6e6ca…c0bf`), `m14_l1_sha256_manifest.json` (`1mZ-AP41GTjQ1EQcADikU2fPN6YGooOYk`).
+    - `m14_l2_qwen3_8b_qlora/` (`1pvHHD5uI4lXKiKSobcPT62p2CeS3p-tj`): `m14_l2_qwen3_8b_qlora.tar` (`1AlETOnnfdLUf0vHB8vwhckgJJpm0Nzfr`, `177.49 MiB`, tar SHA-256 `79ec4e0c…a624`), `m14_l2_sha256_manifest.json` (`1rCpJz-LosYxz7qREdmwPfrQMGIMVyxe3`).
+  - Burst 2 Evals (`MyDrive/cyber_distill/evals/`, `1HDpf5UStBjoqpcmIH1xSSW_BP2BLQjVF`): `m14_b2_gold_eval_report.json` (`1hihHBMhgHkZAc49P_LTGNTT4kzlZze4x`), `m14_b2_hard_soc_report.json` (`1R_tDF5rFtdKnTt6YYATKjQLHtifl0SBx`), `m14_b2_eval_manifest.json` (`1m2nHEDMxQHuuc_xkD2MJqaR05OzCNxcJ`), `m14_l1_calibration.json` (`1GD5jKgUyS4-S_BIRTVKQx3kNKsrw3wl4`), `m14_b2_timings.json` (`1REVmhMjxirrsVm5KGJ9C5OrZ6CCxmyou`).
+  - Runtime & CU: **`5.07 CU` Burst 2** (`21.61 → 16.54 CU`: `0.56 CU` Stage 1 + `4.51 CU` Stages 2–3), **`7.42 CU` cumulative M14** (`23.96 → 16.54 CU`, incl. `2.35 CU` Burst 1), **`16.54 CU` remaining**, **`0` active sessions**, **`0.00/hr`**.
+
+> **Caveats (`99.7%` Windows Sysmon & `0` Extracted Claims):** `m14_gold_locked_test.jsonl` is **`99.7%` Windows Sysmon** (`359/360` `otrf_sysmon_win`, `1/360` `otrf_auditd_linux`, `0` Zeek/Suricata) — treat these results as **Windows Sysmon telemetry evaluation**, not cross-OS or network proof. Additionally, relational `claim_verifier.py` recorded **`rows_with_extracted_claims: 0`** across all `360` gold rows (`359/359` valid pass vacuously) because the current 5-key L2 triage targets do not emit explicit entity citations (`cited_evidence`). Sliding-window L1b scanning, non-vacuous `cited_evidence` verification, and multi-OS/network balance are required before broader claims. This repo is `PROTOTYPE / LAB` only.
+
 ## CLI Usage (Local)
 
 ```bash
@@ -243,11 +296,14 @@ python3 -m evals.unseen_ood_benchmark --dry-run
 
 # 13. Build Milestone 13 targeted gap-closure dataset (0 CU, zero-overlap verified)
 python3 -m data.build_m13_targeted_dataset
+
+# 14. Fetch/scrub Milestone 14 real public OTRF/Mordor telemetry + audit val shortcuts (0 CU)
+python3 -m data.fetch_m14_real_telemetry --audit-val
 ```
 
 ## Local Verification
 
-Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **157/157 tests passing**):
+Requires Python 3.12+ with `cryptography`, `duckdb`, `pytest`, and `ruff` (currently **168/168 tests passing**):
 
 ```bash
 find . -name '*.py' -not -path './.venv/*' -print0 | xargs -0 python3 -m py_compile
