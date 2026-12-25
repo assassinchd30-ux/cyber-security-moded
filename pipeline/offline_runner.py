@@ -47,11 +47,16 @@ from gateway.durable_gateway import (
     sign_bytes,
     validate_ascii_identifier,
 )
+from gateway.policy_check import CONTAINMENT_ACTIONS
 from gateway.rev_c_controls import (
     AdvisorBlockedError,
     AnalystQueue,
     ControlPlaneError,
     QuarantineQueue,
+)
+from pipeline.invariance_probe import (
+    BUDGET_SATURATED_HUMAN_QUEUE,
+    InvarianceProbe,
 )
 from pipeline.l1b_prompt_guard import (
     DEFAULT_L1B_THRESHOLD,
@@ -79,6 +84,9 @@ ALLOWED_DEFENSIVE_ACTIONS: frozenset[str] = frozenset(
         "create-triage-ticket",
         DECEPTION_ACTION,
     }
+)
+_CONTAINMENT_ACTIONS_LOWER: frozenset[str] = frozenset(
+    action.lower() for action in CONTAINMENT_ACTIONS
 )
 
 
@@ -439,33 +447,38 @@ def _summarize_ocsf_events(
     ocsf_events: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
-    for ev in ocsf_events:
-        entry: dict[str, Any] = {
-            "raw_source": ev.get("raw_source"),
-            "class_name": ev.get("class_name"),
-            "severity_id": ev.get("severity_id", 0),
-            "time": ev.get("time"),
+    allowed_scalar = frozenset({"raw_source", "class_name", "severity_id", "time"})
+    allowed_nested = frozenset(
+        {
+            "metadata",
+            "device",
+            "actor",
+            "network",
+            "file",
+            "finding_info",
+            "src_endpoint",
+            "dst_endpoint",
         }
-        if ev.get("device"):
-            entry["device"] = copy.deepcopy(ev["device"])
-        if ev.get("actor"):
-            entry["actor"] = copy.deepcopy(ev["actor"])
-        if ev.get("process"):
-            proc = ev["process"]
-            compact_proc: dict[str, Any] = {}
-            for key in ("name", "pid", "cmd_line"):
-                if key in proc:
-                    compact_proc[key] = proc[key]
-            if compact_proc:
-                entry["process"] = compact_proc
-        if ev.get("network"):
-            entry["network"] = copy.deepcopy(ev["network"])
-        if ev.get("finding_info"):
-            entry["finding_info"] = copy.deepcopy(ev["finding_info"])
-        if ev.get("src_endpoint"):
-            entry["src_endpoint"] = copy.deepcopy(ev["src_endpoint"])
-        if ev.get("dst_endpoint"):
-            entry["dst_endpoint"] = copy.deepcopy(ev["dst_endpoint"])
+    )
+    allowed_proc = frozenset({"name", "pid", "cmd_line"})
+    for ev in ocsf_events:
+        entry: dict[str, Any] = {}
+        for key, value in ev.items():
+            if key in allowed_scalar:
+                entry[key] = value
+            elif key == "process" and isinstance(value, Mapping):
+                compact_proc = {
+                    pk: copy.deepcopy(pv)
+                    for pk, pv in value.items()
+                    if pk in allowed_proc
+                }
+                if compact_proc:
+                    entry["process"] = compact_proc
+            elif key in allowed_nested and value:
+                entry[key] = copy.deepcopy(value)
+        for req_key in ("raw_source", "class_name", "time"):
+            entry.setdefault(req_key, ev.get(req_key))
+        entry.setdefault("severity_id", ev.get("severity_id", 0))
         summaries.append(entry)
     return summaries
 
@@ -722,6 +735,7 @@ class OfflinePipelineRunner:
         window_seconds: int = 300,
         default_tenant_id: str = "tenant-lab",
         l1b_guard: L1BPromptGuard | None = None,
+        invariance_probe: InvarianceProbe | None = None,
     ) -> None:
         self.gateway = gateway
         self.analyst_queue: AnalystQueue = gateway.analyst_queue
@@ -766,6 +780,16 @@ class OfflinePipelineRunner:
                 backend="stub",
             )
         )
+        if invariance_probe is not None and not isinstance(
+            invariance_probe, InvarianceProbe
+        ):
+            raise TypeError(
+                "invariance_probe must be InvarianceProbe or None, "
+                f"got {type(invariance_probe).__name__}"
+            )
+        self.invariance_probe: InvarianceProbe = (
+            invariance_probe if invariance_probe is not None else InvarianceProbe()
+        )
 
     def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Always blocked in offline mode via AdvisorGate."""
@@ -800,6 +824,7 @@ class OfflinePipelineRunner:
         asset_metadata: Mapping[str, Any] | None = None,
         risk_score: CompositeRiskScore | float | None = None,
         l1b_guard: L1BPromptGuard | None = None,
+        invariance_probe: InvarianceProbe | None = None,
     ) -> dict[str, Any]:
         """Execute stages (a)-(e) of the offline Rev C+ defensive pipeline."""
         resolved_run_id = _safe_ascii_id(
@@ -818,6 +843,18 @@ class OfflinePipelineRunner:
                 f"l1b_guard must be L1BPromptGuard or None, got {type(l1b_guard).__name__}"
             )
         active_l1b_guard = l1b_guard if l1b_guard is not None else self.l1b_guard
+        if invariance_probe is not None and not isinstance(
+            invariance_probe, InvarianceProbe
+        ):
+            raise TypeError(
+                "invariance_probe must be InvarianceProbe or None, "
+                f"got {type(invariance_probe).__name__}"
+            )
+        active_invariance_probe = (
+            invariance_probe
+            if invariance_probe is not None
+            else self.invariance_probe
+        )
 
         # (a) Telemetry ingestion -> reconciled OCSF normalization.
         rec = normalize_stream_reconciled(
@@ -839,6 +876,7 @@ class OfflinePipelineRunner:
                 "reconciliation": reconciliation,
                 "storm_dedup": None,
                 "l1b_prompt_guard": None,
+                "invariance_probe": None,
                 "subgraph_summary": None,
                 "redaction_report": None,
                 "triage": None,
@@ -896,6 +934,7 @@ class OfflinePipelineRunner:
                 "storm_dedup": storm_dedup_summary,
                 "layer0": layer0,
                 "l1b_prompt_guard": None,
+                "invariance_probe": None,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": None,
                 "triage": None,
@@ -939,6 +978,7 @@ class OfflinePipelineRunner:
                     "storm_dedup": storm_dedup_summary,
                     "pre_model_gate": pre_gate,
                     "l1b_prompt_guard": None,
+                    "invariance_probe": None,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": None,
                     "triage": None,
@@ -1002,6 +1042,7 @@ class OfflinePipelineRunner:
                 "storm_dedup": storm_dedup_summary,
                 "pre_model_gate": pre_gate,
                 "l1b_prompt_guard": l1b_report,
+                "invariance_probe": None,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": None,
                 "triage": None,
@@ -1078,6 +1119,7 @@ class OfflinePipelineRunner:
                     "storm_dedup": storm_dedup_summary,
                     "pre_model_gate": pre_gate,
                     "l1b_prompt_guard": l1b_report,
+                    "invariance_probe": None,
                     "l1_l2_calibration": l1_l2_calibration,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
@@ -1132,6 +1174,7 @@ class OfflinePipelineRunner:
                 "storm_dedup": storm_dedup_summary,
                 "pre_model_gate": pre_gate,
                 "l1b_prompt_guard": l1b_report,
+                "invariance_probe": None,
                 "l1_l2_calibration": l1_l2_calibration,
                 "severity_floor": severity_floor,
                 "subgraph_summary": subgraph["summary"],
@@ -1164,6 +1207,7 @@ class OfflinePipelineRunner:
                 "reconciliation": reconciliation,
                 "storm_dedup": storm_dedup_summary,
                 "l1b_prompt_guard": l1b_report,
+                "invariance_probe": None,
                 "severity_floor": severity_floor,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
@@ -1210,6 +1254,7 @@ class OfflinePipelineRunner:
                     "reconciliation": reconciliation,
                     "storm_dedup": storm_dedup_summary,
                     "l1b_prompt_guard": l1b_report,
+                    "invariance_probe": None,
                     "severity_floor": severity_floor,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
@@ -1243,6 +1288,7 @@ class OfflinePipelineRunner:
                     "reconciliation": reconciliation,
                     "storm_dedup": storm_dedup_summary,
                     "l1b_prompt_guard": l1b_report,
+                    "invariance_probe": None,
                     "severity_floor": severity_floor,
                     "subgraph_summary": subgraph["summary"],
                     "redaction_report": redaction_report,
@@ -1254,7 +1300,7 @@ class OfflinePipelineRunner:
                 }
             sandbox_verified = True
 
-        # (d3) DurableGateway control plane.
+        # (d2b) InvarianceProbe fail-closed gate (ONLY for containment actions).
         target_id = _safe_ascii_id(
             str(proposal.get("target_id", "host-lab")), "host-lab"
         )
@@ -1264,6 +1310,149 @@ class OfflinePipelineRunner:
             if raw_action == DECEPTION_ACTION
             else _safe_ascii_id(raw_action, "create-triage-ticket")
         )
+        probe_now = (
+            None
+            if active_invariance_probe.has_custom_clock or now_ts is None
+            else float(now_ts)
+        )
+        is_containment = action.strip().lower() in _CONTAINMENT_ACTIONS_LOWER
+        post_probe_stages = (
+            ["triage", "severity_floor", "invariance_probe"]
+            if is_containment
+            else ["triage", "severity_floor"]
+        )
+        if not is_containment:
+            invariance_report: dict[str, Any] = {
+                "schema": "invariance_probe_v1",
+                "status": "SKIPPED_NON_CONTAINMENT",
+                "passed": True,
+                "skipped": True,
+                "action": action,
+                "veto_reason": None,
+                "probes_used_in_window": active_invariance_probe.probes_in_window(
+                    now=probe_now
+                ),
+                "max_probes_per_window": active_invariance_probe.max_probes_per_window,
+                "reason": (
+                    f"Skipped invariance probe for non-containment action {action!r}"
+                ),
+            }
+        else:
+            baseline_verdict = (
+                f"{str(triage['trace'].get('priority', '')).strip().lower()}:"
+                f"{action.lower()}"
+            )
+
+            def _score_mutated_batch(mut_events: list[dict[str, Any]]) -> str:
+                mut_subgraph = build_entity_subgraph(
+                    mut_events,
+                    window_seconds=self.window_seconds,
+                    seed_entity=seed_entity,
+                    max_hops=max_hops,
+                )
+                mut_bundle: dict[str, Any] = {
+                    "run_id": resolved_run_id,
+                    "subgraph": mut_subgraph,
+                    "event_summaries": _summarize_ocsf_events(mut_events),
+                }
+                if pre_gate is not None:
+                    mut_bundle["pre_model_gate_tags"] = list(pre_gate["tags"])
+                if static_slices is not None:
+                    mut_bundle["static_slices"] = list(static_slices)
+                if patch_request is not None:
+                    mut_bundle["patch_request"] = dict(patch_request)
+                if extra_context is not None:
+                    for key, value in extra_context.items():
+                        if key not in mut_bundle:
+                            mut_bundle[key] = value
+                mut_redacted, _ = redact_for_quarantined_model(mut_bundle)
+                mut_triage = self.adapter.propose(
+                    mut_redacted, proposal_mode=proposal_mode
+                )
+                mut_proposal = mut_triage["proposal"]
+                mut_raw_action = str(
+                    mut_proposal.get("defensive_action", "create-triage-ticket")
+                )
+                mut_action = (
+                    DECEPTION_ACTION
+                    if mut_raw_action == DECEPTION_ACTION
+                    else _safe_ascii_id(mut_raw_action, "create-triage-ticket")
+                )
+                mut_prio = str(mut_triage["trace"].get("priority", "")).strip().lower()
+                return f"{mut_prio}:{mut_action.lower()}"
+
+            raw_probe = active_invariance_probe.probe_batch(
+                ocsf_events,
+                baseline_verdict=baseline_verdict,
+                verdict_fn=_score_mutated_batch,
+                now=probe_now,
+            )
+            invariance_report = {**raw_probe, "skipped": False, "action": action}
+            if not invariance_report["passed"]:
+                aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                    {
+                        "proposal_id": f"inv-{resolved_run_id}",
+                        "run_id": resolved_run_id,
+                        "guard": "invariance_probe",
+                        "tainted": True,
+                        "status": invariance_report["status"],
+                        "veto_reason": invariance_report["veto_reason"],
+                        "action": action,
+                        "target_id": target_id,
+                        "baseline_verdict": invariance_report["baseline_verdict"],
+                        "flipped_mutations": list(
+                            invariance_report["flipped_mutations"]
+                        ),
+                        "probes_used_in_window": invariance_report[
+                            "probes_used_in_window"
+                        ],
+                        "max_probes_per_window": invariance_report[
+                            "max_probes_per_window"
+                        ],
+                        "proposal": proposal,
+                        "subgraph_summary": subgraph["summary"],
+                    },
+                    rejected_by="verifier",
+                    reason=invariance_report["reason"],
+                    proposal_type=proposal_type,
+                )
+                fail_status = (
+                    "invariance_budget_saturated"
+                    if invariance_report["status"] == BUDGET_SATURATED_HUMAN_QUEUE
+                    else "blocked_by_invariance_probe"
+                )
+                invariance_report = {
+                    **invariance_report,
+                    "routed_to_analyst_queue": True,
+                    "tainted": True,
+                }
+                return {
+                    "schema": "offline_pipeline_run_v1",
+                    "run_id": resolved_run_id,
+                    "status": fail_status,
+                    "bypasses_ai": False,
+                    "ai_invoked": True,
+                    "executed": False,
+                    "tainted": True,
+                    "stage_order": [*stage_order, *post_probe_stages],
+                    "reconciliation": reconciliation,
+                    "storm_dedup": storm_dedup_summary,
+                    "pre_model_gate": pre_gate,
+                    "l1b_prompt_guard": l1b_report,
+                    "invariance_probe": invariance_report,
+                    "l1_l2_calibration": l1_l2_calibration,
+                    "severity_floor": severity_floor,
+                    "subgraph_summary": subgraph["summary"],
+                    "redaction_report": redaction_report,
+                    "triage": triage,
+                    "verification": verification,
+                    "gateway_order": None,
+                    "audit_receipt": None,
+                    "analyst_queue_entry": aq_entry,
+                    "queues": self._queue_counts(),
+                }
+
+        # (d3) DurableGateway control plane.
         order_id = _safe_ascii_id(f"ord-{resolved_run_id}", "ord-offline")
         evidence_obj = {
             "run_id": resolved_run_id,
@@ -1344,12 +1533,13 @@ class OfflinePipelineRunner:
                 "tainted": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
-                "stage_order": [*stage_order, "triage", "severity_floor", "gateway"],
+                "stage_order": [*stage_order, *post_probe_stages, "gateway"],
                 "reconciliation": reconciliation,
                 "storm_dedup": storm_dedup_summary,
                 "severity_floor": severity_floor,
                 "pre_model_gate": pre_gate,
                 "l1b_prompt_guard": l1b_report,
+                "invariance_probe": invariance_report,
                 "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
@@ -1399,12 +1589,13 @@ class OfflinePipelineRunner:
                 "tainted": False,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
-                "stage_order": [*stage_order, "triage", "severity_floor", "executor"],
+                "stage_order": [*stage_order, *post_probe_stages, "executor"],
                 "reconciliation": reconciliation,
                 "storm_dedup": storm_dedup_summary,
                 "severity_floor": severity_floor,
                 "pre_model_gate": pre_gate,
                 "l1b_prompt_guard": l1b_report,
+                "invariance_probe": invariance_report,
                 "l1_l2_calibration": l1_l2_calibration,
                 "subgraph_summary": subgraph["summary"],
                 "redaction_report": redaction_report,
@@ -1424,12 +1615,13 @@ class OfflinePipelineRunner:
             "ai_invoked": True,
             "executed": True,
             "tainted": False,
-            "stage_order": [*stage_order, "triage", "severity_floor", "execute"],
+            "stage_order": [*stage_order, *post_probe_stages, "execute"],
             "reconciliation": reconciliation,
             "storm_dedup": storm_dedup_summary,
             "severity_floor": severity_floor,
             "pre_model_gate": pre_gate,
             "l1b_prompt_guard": l1b_report,
+            "invariance_probe": invariance_report,
             "l1_l2_calibration": l1_l2_calibration,
             "subgraph_summary": subgraph["summary"],
             "redaction_report": redaction_report,
