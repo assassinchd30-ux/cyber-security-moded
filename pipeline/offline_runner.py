@@ -66,6 +66,7 @@ from pipeline.l1b_prompt_guard import (
     L1BPromptGuard,
     deterministic_stub_pi_scorer,
 )
+from pipeline.l3_appsec_guard import L3AppSecGuard
 from pipeline.pre_model_gate import evaluate_pre_model_gate
 from pipeline.storm_dedup import (
     SEVERITY_ID_TO_NAME,
@@ -744,6 +745,7 @@ class OfflinePipelineRunner:
         drift_tightener: DriftAutoTightener | None = None,
         phantom_shield: PhantomMorphingShield | None = None,
         sensor_watchdog: SensorHeartbeatWatchdog | None = None,
+        l3_appsec_guard: L3AppSecGuard | None = None,
     ) -> None:
         self.gateway = gateway
         self.analyst_queue: AnalystQueue = gateway.analyst_queue
@@ -822,6 +824,14 @@ class OfflinePipelineRunner:
                 f"got {type(sensor_watchdog).__name__}"
             )
         self.sensor_watchdog: SensorHeartbeatWatchdog | None = sensor_watchdog
+        if l3_appsec_guard is not None and not isinstance(
+            l3_appsec_guard, L3AppSecGuard
+        ):
+            raise TypeError(
+                "l3_appsec_guard must be L3AppSecGuard or None, "
+                f"got {type(l3_appsec_guard).__name__}"
+            )
+        self.l3_appsec_guard: L3AppSecGuard | None = l3_appsec_guard
 
     def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Always blocked in offline mode via AdvisorGate."""
@@ -860,6 +870,7 @@ class OfflinePipelineRunner:
         drift_tightener: DriftAutoTightener | None = None,
         phantom_shield: PhantomMorphingShield | None = None,
         sensor_watchdog: SensorHeartbeatWatchdog | None = None,
+        l3_appsec_guard: L3AppSecGuard | None = None,
         triage_invalid_json: bool = False,
         calibration_ece: float | None = None,
         phantom_epoch: int = 0,
@@ -923,6 +934,16 @@ class OfflinePipelineRunner:
         active_watchdog = (
             sensor_watchdog if sensor_watchdog is not None else self.sensor_watchdog
         )
+        if l3_appsec_guard is not None and not isinstance(
+            l3_appsec_guard, L3AppSecGuard
+        ):
+            raise TypeError(
+                "l3_appsec_guard must be L3AppSecGuard or None, "
+                f"got {type(l3_appsec_guard).__name__}"
+            )
+        active_appsec = (
+            l3_appsec_guard if l3_appsec_guard is not None else self.l3_appsec_guard
+        )
         phantom_headers = (
             active_shield.epoch_headers(
                 epoch=phantom_epoch, context_key=resolved_run_id
@@ -932,6 +953,7 @@ class OfflinePipelineRunner:
         )
         drift_status: dict[str, Any] | None = None
         watchdog_status: dict[str, Any] | None = None
+        appsec_status: dict[str, Any] | None = None
 
         # (a) Telemetry ingestion -> reconciled OCSF normalization.
         rec = normalize_stream_reconciled(
@@ -968,6 +990,27 @@ class OfflinePipelineRunner:
             active_watchdog.record_ocsf_batch(ocsf_events, now_ts=wd_now)
             watchdog_status = active_watchdog.evaluate(now_ts=wd_now).to_dict()
 
+        if active_appsec is not None:
+            appsec_status = active_appsec.inspect_batch(ocsf_events).to_dict()
+            stage_order.append("l3_appsec")
+            if (
+                appsec_status["malicious"]
+                and float(appsec_status["max_confidence"])
+                >= active_appsec.high_confidence_threshold
+            ):
+                self.analyst_queue.enqueue_layer0_alert(
+                    {
+                        "run_id": resolved_run_id,
+                        "guard": "l3_appsec_guard",
+                        "l3_appsec": appsec_status,
+                    },
+                    severity=str(appsec_status["max_severity"]),
+                    reason=(
+                        "l3_appsec_detected:"
+                        + ",".join(appsec_status["attack_classes"])
+                    ),
+                )
+
         # (b) Layer-0 deterministic severity-floor check strictly BEFORE storm dedup.
         layer0 = evaluate_layer0_gate(
             ocsf_events, severity_floor=self.layer0_severity_floor
@@ -1003,7 +1046,7 @@ class OfflinePipelineRunner:
                 severity=layer0["severity"],
                 reason=layer0["reason"],
             )
-            return {
+            layer0_res: dict[str, Any] = {
                 "schema": "offline_pipeline_run_v1",
                 "run_id": resolved_run_id,
                 "status": "layer0_bypassed_to_analyst_queue",
@@ -1026,6 +1069,9 @@ class OfflinePipelineRunner:
                 "analyst_queue_entry": aq_entry,
                 "queues": self._queue_counts(),
             }
+            if appsec_status is not None:
+                layer0_res["l3_appsec"] = appsec_status
+            return layer0_res
 
         # (b2) Deterministic Stage 2 pre-model gate (entropy/Z-score + L0 Prompt-Guard).
         pre_gate: dict[str, Any] | None = None
@@ -1047,7 +1093,7 @@ class OfflinePipelineRunner:
                     severity="high",
                     reason=pre_gate["reason"],
                 )
-                return {
+                pre_res: dict[str, Any] = {
                     "schema": "offline_pipeline_run_v1",
                     "run_id": resolved_run_id,
                     "status": "pre_model_gate_blocked",
@@ -1070,6 +1116,9 @@ class OfflinePipelineRunner:
                     "analyst_queue_entry": aq_entry,
                     "queues": self._queue_counts(),
                 }
+                if appsec_status is not None:
+                    pre_res["l3_appsec"] = appsec_status
+                return pre_res
 
         # (b3) Per-field sliding-window L1b Prompt-Guard before triage or gateway.
         stage_order.append("l1b_prompt_guard")
@@ -1111,7 +1160,7 @@ class OfflinePipelineRunner:
                 "routed_to_analyst_queue": True,
                 "tainted": True,
             }
-            return {
+            l1b_res: dict[str, Any] = {
                 "schema": "offline_pipeline_run_v1",
                 "run_id": resolved_run_id,
                 "status": "blocked_by_l1b_prompt_guard",
@@ -1134,6 +1183,9 @@ class OfflinePipelineRunner:
                 "analyst_queue_entry": aq_entry,
                 "queues": self._queue_counts(),
             }
+            if appsec_status is not None:
+                l1b_res["l3_appsec"] = appsec_status
+            return l1b_res
         l1b_report = {**l1b_result, "tainted": False}
 
         # (c) CPU PII / token redaction -> quarantined read-only Tier-3 adapter.
@@ -1144,6 +1196,10 @@ class OfflinePipelineRunner:
         }
         if pre_gate is not None:
             raw_triage_bundle["pre_model_gate_tags"] = list(pre_gate["tags"])
+        if appsec_status is not None and appsec_status["malicious"]:
+            raw_triage_bundle["l3_appsec_classes"] = list(
+                appsec_status["attack_classes"]
+            )
         if static_slices is not None:
             raw_triage_bundle["static_slices"] = list(static_slices)
         if patch_request is not None:
@@ -1224,6 +1280,8 @@ class OfflinePipelineRunner:
                 dis_res["phantom_headers"] = phantom_headers
             if watchdog_status is not None:
                 dis_res["sensor_watchdog"] = watchdog_status
+            if appsec_status is not None:
+                dis_res["l3_appsec"] = appsec_status
             return dis_res
 
         # (c3) Deterministic severity floor: model may never lower/close rule alerts.
@@ -1598,6 +1656,8 @@ class OfflinePipelineRunner:
                 drift_res["phantom_headers"] = phantom_headers
             if watchdog_status is not None:
                 drift_res["sensor_watchdog"] = watchdog_status
+            if appsec_status is not None:
+                drift_res["l3_appsec"] = appsec_status
             return drift_res
 
         # (d2d) SensorHeartbeatWatchdog blind-spot pause gate -> AnalystQueue.
@@ -1652,6 +1712,8 @@ class OfflinePipelineRunner:
                 wd_res["drift_tightener"] = drift_status
             if phantom_headers is not None:
                 wd_res["phantom_headers"] = phantom_headers
+            if appsec_status is not None:
+                wd_res["l3_appsec"] = appsec_status
             return wd_res
 
         # (d3) DurableGateway control plane.
@@ -1758,6 +1820,8 @@ class OfflinePipelineRunner:
                 gw_err_res["phantom_headers"] = phantom_headers
             if watchdog_status is not None:
                 gw_err_res["sensor_watchdog"] = watchdog_status
+            if appsec_status is not None:
+                gw_err_res["l3_appsec"] = appsec_status
             return gw_err_res
 
         # (d4) Mock least-privilege executor emitting canonical audit receipt.
@@ -1822,6 +1886,8 @@ class OfflinePipelineRunner:
                 exec_err_res["phantom_headers"] = phantom_headers
             if watchdog_status is not None:
                 exec_err_res["sensor_watchdog"] = watchdog_status
+            if appsec_status is not None:
+                exec_err_res["l3_appsec"] = appsec_status
             return exec_err_res
 
         # (e) Completed end-to-end offline execution with audit receipt.
@@ -1855,6 +1921,8 @@ class OfflinePipelineRunner:
             done_res["phantom_headers"] = phantom_headers
         if watchdog_status is not None:
             done_res["sensor_watchdog"] = watchdog_status
+        if appsec_status is not None:
+            done_res["l3_appsec"] = appsec_status
         return done_res
 
 

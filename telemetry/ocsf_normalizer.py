@@ -17,6 +17,12 @@ from telemetry.auditd_normalizer import (
     SUPPORTED_AUDITD_TYPES,
     normalize_auditd,
 )
+from telemetry.http_api_normalizer import (
+    HTTP_API_ALIASES,
+    HTTP_API_EVENT_SOURCE,
+    is_clf_access_log_line,
+    normalize_http_api,
+)
 
 OCSF_VERSION = "1.1.0"
 _MAX_JSON_DEPTH = 64
@@ -59,6 +65,8 @@ _SUPPORTED_SOURCES = (
     "passive_canary",
     "linux_auditd",
     "auditd",
+    "http_api",
+    "waf_http",
 )
 
 
@@ -271,6 +279,22 @@ def detect_source(record: Mapping[str, Any]) -> str:
         and "audit(" in rec_msg
     ):
         return AUDITD_EVENT_SOURCE
+
+    if ev_src in HTTP_API_ALIASES:
+        return HTTP_API_EVENT_SOURCE
+    for line_key in ("access_log", "clf_line"):
+        raw_clf = record.get(line_key)
+        if isinstance(raw_clf, str) and is_clf_access_log_line(raw_clf):
+            return HTTP_API_EVENT_SOURCE
+    has_http_method = any(
+        isinstance(record.get(k), str) and record.get(k).strip()
+        for k in ("http_method", "request_method", "method")
+    )
+    has_http_target = any(
+        k in record for k in ("path", "url", "uri", "http_uri", "status_code", "headers")
+    )
+    if has_http_method and has_http_target:
+        return HTTP_API_EVENT_SOURCE
 
     raise ValueError(f"Unable to detect telemetry source from keys: {sorted(record)}")
 
@@ -1258,13 +1282,17 @@ def normalize_record(
     record: Mapping[str, Any] | str,
     source: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize a single telemetry JSON object or auditd line into OCSF v1.1.0."""
+    """Normalize a telemetry JSON object, auditd line, or HTTP access log."""
     src_norm = source.strip().lower() if isinstance(source, str) else None
     if isinstance(record, str):
         if src_norm in {AUDITD_EVENT_SOURCE, "auditd"} or (
             src_norm is None and "msg=audit(" in record
         ):
             return normalize_auditd(record)
+        if src_norm in HTTP_API_ALIASES or (
+            src_norm is None and is_clf_access_log_line(record)
+        ):
+            return normalize_http_api(record)
         raise TypeError(
             f"Expected mapping telemetry record, got {type(record).__name__}"
         )
@@ -1288,6 +1316,8 @@ def normalize_record(
         return normalize_passive_canary(record)
     if resolved in {AUDITD_EVENT_SOURCE, "auditd"}:
         return normalize_auditd(record)
+    if resolved in HTTP_API_ALIASES:
+        return normalize_http_api(record)
     raise ValueError(f"Unsupported telemetry source: {resolved!r}")
 
 

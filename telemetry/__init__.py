@@ -15,6 +15,12 @@ _EXPORTS: dict[str, str] = {
     "normalize_auditd_group": "telemetry.auditd_normalizer",
     "normalize_auditd_lines": "telemetry.auditd_normalizer",
     "parse_auditd_line_safe": "telemetry.auditd_normalizer",
+    "HTTP_API_ALIASES": "telemetry.http_api_normalizer",
+    "HTTP_API_EVENT_SOURCE": "telemetry.http_api_normalizer",
+    "is_clf_access_log_line": "telemetry.http_api_normalizer",
+    "normalize_http_api": "telemetry.http_api_normalizer",
+    "normalize_http_api_stream": "telemetry.http_api_normalizer",
+    "parse_http_api_safe": "telemetry.http_api_normalizer",
 }
 
 __all__ = list(_EXPORTS)
