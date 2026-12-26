@@ -23,6 +23,18 @@ from telemetry.http_api_normalizer import (
     is_clf_access_log_line,
     normalize_http_api,
 )
+from telemetry.posture_audit_normalizer import (
+    POSTURE_AUDIT_ALIASES,
+    POSTURE_AUDIT_EVENT_SOURCE,
+    is_posture_audit_record,
+    normalize_posture_audit,
+)
+from telemetry.win_security_evtx_normalizer import (
+    WIN_SECURITY_ALIASES,
+    WIN_SECURITY_EVENT_SOURCE,
+    is_win_security_evtx_record,
+    normalize_win_security_evtx,
+)
 
 OCSF_VERSION = "1.1.0"
 _MAX_JSON_DEPTH = 64
@@ -67,6 +79,9 @@ _SUPPORTED_SOURCES = (
     "auditd",
     "http_api",
     "waf_http",
+    "win_security_evtx",
+    "windows_security",
+    "posture_audit",
 )
 
 
@@ -197,10 +212,12 @@ def parse_timestamp(value: Any) -> tuple[str, int]:
 
 
 def detect_source(record: Mapping[str, Any]) -> str:
-    """Detect source (sysmon/zeek/suricata/wazuh/trivy/abusech/passive_canary)."""
+    """Detect source (sysmon/zeek/suricata/wazuh/trivy/abusech/passive_canary/etc.)."""
     channel = str(record.get("Channel", ""))
     if "sysmon" in channel.lower():
         return "sysmon"
+    if is_win_security_evtx_record(record):
+        return WIN_SECURITY_EVENT_SOURCE
     if ("EventID" in record or "event_id" in record) and any(
         key in record for key in _SYSMON_HINT_KEYS
     ):
@@ -235,6 +252,9 @@ def detect_source(record: Mapping[str, Any]) -> str:
         key in record for key in ("agent", "manager", "decoder")
     ):
         return "wazuh"
+
+    if is_posture_audit_record(record):
+        return POSTURE_AUDIT_EVENT_SOURCE
 
     if "VulnerabilityID" in record:
         return "trivy"
@@ -1282,7 +1302,7 @@ def normalize_record(
     record: Mapping[str, Any] | str,
     source: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize a telemetry JSON object, auditd line, or HTTP access log."""
+    """Normalize a telemetry JSON object, auditd line, EVTX, posture, or HTTP log."""
     src_norm = source.strip().lower() if isinstance(source, str) else None
     if isinstance(record, str):
         if src_norm in {AUDITD_EVENT_SOURCE, "auditd"} or (
@@ -1293,6 +1313,10 @@ def normalize_record(
             src_norm is None and is_clf_access_log_line(record)
         ):
             return normalize_http_api(record)
+        if src_norm in WIN_SECURITY_ALIASES:
+            return normalize_win_security_evtx(record)
+        if src_norm in POSTURE_AUDIT_ALIASES:
+            return normalize_posture_audit(record)
         raise TypeError(
             f"Expected mapping telemetry record, got {type(record).__name__}"
         )
@@ -1318,6 +1342,10 @@ def normalize_record(
         return normalize_auditd(record)
     if resolved in HTTP_API_ALIASES:
         return normalize_http_api(record)
+    if resolved in WIN_SECURITY_ALIASES:
+        return normalize_win_security_evtx(record)
+    if resolved in POSTURE_AUDIT_ALIASES:
+        return normalize_posture_audit(record)
     raise ValueError(f"Unsupported telemetry source: {resolved!r}")
 
 

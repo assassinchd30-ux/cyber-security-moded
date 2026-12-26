@@ -68,6 +68,7 @@ from pipeline.l1b_prompt_guard import (
 )
 from pipeline.l3_appsec_guard import L3AppSecGuard
 from pipeline.pre_model_gate import evaluate_pre_model_gate
+from pipeline.rule_engine import DeterministicRuleEngine
 from pipeline.storm_dedup import (
     SEVERITY_ID_TO_NAME,
     SEVERITY_NAME_TO_ID,
@@ -746,6 +747,7 @@ class OfflinePipelineRunner:
         phantom_shield: PhantomMorphingShield | None = None,
         sensor_watchdog: SensorHeartbeatWatchdog | None = None,
         l3_appsec_guard: L3AppSecGuard | None = None,
+        rule_engine: DeterministicRuleEngine | None = None,
     ) -> None:
         self.gateway = gateway
         self.analyst_queue: AnalystQueue = gateway.analyst_queue
@@ -832,6 +834,14 @@ class OfflinePipelineRunner:
                 f"got {type(l3_appsec_guard).__name__}"
             )
         self.l3_appsec_guard: L3AppSecGuard | None = l3_appsec_guard
+        if rule_engine is not None and not isinstance(
+            rule_engine, DeterministicRuleEngine
+        ):
+            raise TypeError(
+                "rule_engine must be DeterministicRuleEngine or None, "
+                f"got {type(rule_engine).__name__}"
+            )
+        self.rule_engine: DeterministicRuleEngine | None = rule_engine
 
     def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Always blocked in offline mode via AdvisorGate."""
@@ -871,6 +881,7 @@ class OfflinePipelineRunner:
         phantom_shield: PhantomMorphingShield | None = None,
         sensor_watchdog: SensorHeartbeatWatchdog | None = None,
         l3_appsec_guard: L3AppSecGuard | None = None,
+        rule_engine: DeterministicRuleEngine | None = None,
         triage_invalid_json: bool = False,
         calibration_ece: float | None = None,
         phantom_epoch: int = 0,
@@ -944,6 +955,16 @@ class OfflinePipelineRunner:
         active_appsec = (
             l3_appsec_guard if l3_appsec_guard is not None else self.l3_appsec_guard
         )
+        if rule_engine is not None and not isinstance(
+            rule_engine, DeterministicRuleEngine
+        ):
+            raise TypeError(
+                "rule_engine must be DeterministicRuleEngine or None, "
+                f"got {type(rule_engine).__name__}"
+            )
+        active_rule_engine = (
+            rule_engine if rule_engine is not None else self.rule_engine
+        )
         phantom_headers = (
             active_shield.epoch_headers(
                 epoch=phantom_epoch, context_key=resolved_run_id
@@ -954,6 +975,7 @@ class OfflinePipelineRunner:
         drift_status: dict[str, Any] | None = None
         watchdog_status: dict[str, Any] | None = None
         appsec_status: dict[str, Any] | None = None
+        rule_engine_status: dict[str, Any] | None = None
 
         # (a) Telemetry ingestion -> reconciled OCSF normalization.
         rec = normalize_stream_reconciled(
@@ -1008,6 +1030,27 @@ class OfflinePipelineRunner:
                     reason=(
                         "l3_appsec_detected:"
                         + ",".join(appsec_status["attack_classes"])
+                    ),
+                )
+
+        if active_rule_engine is not None:
+            rule_eval = active_rule_engine.evaluate_batch(ocsf_events)
+            rule_engine_status = rule_eval.to_dict()
+            stage_order.append("rule_engine")
+            if rule_eval.high_severity_match_count > 0:
+                alert_sev = (
+                    "critical" if rule_eval.max_severity == "critical" else "high"
+                )
+                self.analyst_queue.enqueue_layer0_alert(
+                    {
+                        "run_id": resolved_run_id,
+                        "guard": "deterministic_rule_engine",
+                        "rule_engine": rule_engine_status,
+                    },
+                    severity=alert_sev,
+                    reason=(
+                        "rule_engine_detected:"
+                        + ",".join(rule_eval.matched_rule_ids)
                     ),
                 )
 
@@ -1071,6 +1114,8 @@ class OfflinePipelineRunner:
             }
             if appsec_status is not None:
                 layer0_res["l3_appsec"] = appsec_status
+            if rule_engine_status is not None:
+                layer0_res["rule_engine"] = rule_engine_status
             return layer0_res
 
         # (b2) Deterministic Stage 2 pre-model gate (entropy/Z-score + L0 Prompt-Guard).
@@ -1118,6 +1163,8 @@ class OfflinePipelineRunner:
                 }
                 if appsec_status is not None:
                     pre_res["l3_appsec"] = appsec_status
+                if rule_engine_status is not None:
+                    pre_res["rule_engine"] = rule_engine_status
                 return pre_res
 
         # (b3) Per-field sliding-window L1b Prompt-Guard before triage or gateway.
@@ -1185,6 +1232,8 @@ class OfflinePipelineRunner:
             }
             if appsec_status is not None:
                 l1b_res["l3_appsec"] = appsec_status
+            if rule_engine_status is not None:
+                l1b_res["rule_engine"] = rule_engine_status
             return l1b_res
         l1b_report = {**l1b_result, "tainted": False}
 
@@ -1199,6 +1248,10 @@ class OfflinePipelineRunner:
         if appsec_status is not None and appsec_status["malicious"]:
             raw_triage_bundle["l3_appsec_classes"] = list(
                 appsec_status["attack_classes"]
+            )
+        if rule_engine_status is not None and rule_engine_status["matched"]:
+            raw_triage_bundle["rule_engine_hits"] = list(
+                rule_engine_status["matched_rule_ids"]
             )
         if static_slices is not None:
             raw_triage_bundle["static_slices"] = list(static_slices)
@@ -1282,6 +1335,8 @@ class OfflinePipelineRunner:
                 dis_res["sensor_watchdog"] = watchdog_status
             if appsec_status is not None:
                 dis_res["l3_appsec"] = appsec_status
+            if rule_engine_status is not None:
+                dis_res["rule_engine"] = rule_engine_status
             return dis_res
 
         # (c3) Deterministic severity floor: model may never lower/close rule alerts.
@@ -1314,7 +1369,7 @@ class OfflinePipelineRunner:
                 reason=downgrade_reason,
                 proposal_type=proposal_type,
             )
-            return {
+            sf_res: dict[str, Any] = {
                 "schema": "offline_pipeline_run_v1",
                 "run_id": resolved_run_id,
                 "status": "severity_floor_downgrade_blocked",
@@ -1339,6 +1394,9 @@ class OfflinePipelineRunner:
                 "analyst_queue_entry": aq_entry,
                 "queues": self._queue_counts(),
             }
+            if rule_engine_status is not None:
+                sf_res["rule_engine"] = rule_engine_status
+            return sf_res
 
         # (d1) Critic policy gate -> rejected proposals go to AnalystQueue.
         if not critic["approved"]:
@@ -1348,7 +1406,7 @@ class OfflinePipelineRunner:
                 reason=critic["reason"],
                 proposal_type=proposal_type,
             )
-            return {
+            critic_res: dict[str, Any] = {
                 "schema": "offline_pipeline_run_v1",
                 "run_id": resolved_run_id,
                 "status": "rejected_by_critic",
@@ -1371,6 +1429,9 @@ class OfflinePipelineRunner:
                 "analyst_queue_entry": aq_entry,
                 "queues": self._queue_counts(),
             }
+            if rule_engine_status is not None:
+                critic_res["rule_engine"] = rule_engine_status
+            return critic_res
 
         # (d2) Band 2 sandbox verification for patch proposals.
         verification: dict[str, Any] | None = None
@@ -1395,7 +1456,7 @@ class OfflinePipelineRunner:
                     category="failed_run",
                     reason=reason,
                 )
-                return {
+                miss_spec_res: dict[str, Any] = {
                     "schema": "offline_pipeline_run_v1",
                     "run_id": resolved_run_id,
                     "status": "rejected_by_verifier",
@@ -1418,6 +1479,9 @@ class OfflinePipelineRunner:
                     "analyst_queue_entry": aq_entry,
                     "queues": self._queue_counts(),
                 }
+                if rule_engine_status is not None:
+                    miss_spec_res["rule_engine"] = rule_engine_status
+                return miss_spec_res
             verification = verify_patch(
                 source_dir=patch_spec.source_dir,
                 repro_cmd=patch_spec.repro_cmd,
@@ -1429,7 +1493,7 @@ class OfflinePipelineRunner:
                 quarantine_queue=self.quarantine_queue,
             )
             if not verification["passed"]:
-                return {
+                ver_res: dict[str, Any] = {
                     "schema": "offline_pipeline_run_v1",
                     "run_id": resolved_run_id,
                     "status": "rejected_by_verifier",
@@ -1451,6 +1515,9 @@ class OfflinePipelineRunner:
                     "audit_receipt": None,
                     "queues": self._queue_counts(),
                 }
+                if rule_engine_status is not None:
+                    ver_res["rule_engine"] = rule_engine_status
+                return ver_res
             sandbox_verified = True
 
         # (d2b) InvarianceProbe fail-closed gate (ONLY for containment actions).
@@ -1579,7 +1646,7 @@ class OfflinePipelineRunner:
                     "routed_to_analyst_queue": True,
                     "tainted": True,
                 }
-                return {
+                inv_res: dict[str, Any] = {
                     "schema": "offline_pipeline_run_v1",
                     "run_id": resolved_run_id,
                     "status": fail_status,
@@ -1604,6 +1671,9 @@ class OfflinePipelineRunner:
                     "analyst_queue_entry": aq_entry,
                     "queues": self._queue_counts(),
                 }
+                if rule_engine_status is not None:
+                    inv_res["rule_engine"] = rule_engine_status
+                return inv_res
 
         # (d2c) DriftAutoTightener containment pause gate -> AnalystQueue.
         if (
@@ -1658,6 +1728,8 @@ class OfflinePipelineRunner:
                 drift_res["sensor_watchdog"] = watchdog_status
             if appsec_status is not None:
                 drift_res["l3_appsec"] = appsec_status
+            if rule_engine_status is not None:
+                drift_res["rule_engine"] = rule_engine_status
             return drift_res
 
         # (d2d) SensorHeartbeatWatchdog blind-spot pause gate -> AnalystQueue.
@@ -1714,6 +1786,8 @@ class OfflinePipelineRunner:
                 wd_res["phantom_headers"] = phantom_headers
             if appsec_status is not None:
                 wd_res["l3_appsec"] = appsec_status
+            if rule_engine_status is not None:
+                wd_res["rule_engine"] = rule_engine_status
             return wd_res
 
         # (d3) DurableGateway control plane.
@@ -1822,6 +1896,8 @@ class OfflinePipelineRunner:
                 gw_err_res["sensor_watchdog"] = watchdog_status
             if appsec_status is not None:
                 gw_err_res["l3_appsec"] = appsec_status
+            if rule_engine_status is not None:
+                gw_err_res["rule_engine"] = rule_engine_status
             return gw_err_res
 
         # (d4) Mock least-privilege executor emitting canonical audit receipt.
@@ -1888,6 +1964,8 @@ class OfflinePipelineRunner:
                 exec_err_res["sensor_watchdog"] = watchdog_status
             if appsec_status is not None:
                 exec_err_res["l3_appsec"] = appsec_status
+            if rule_engine_status is not None:
+                exec_err_res["rule_engine"] = rule_engine_status
             return exec_err_res
 
         # (e) Completed end-to-end offline execution with audit receipt.
@@ -1923,6 +2001,8 @@ class OfflinePipelineRunner:
             done_res["sensor_watchdog"] = watchdog_status
         if appsec_status is not None:
             done_res["l3_appsec"] = appsec_status
+        if rule_engine_status is not None:
+            done_res["rule_engine"] = rule_engine_status
         return done_res
 
 
