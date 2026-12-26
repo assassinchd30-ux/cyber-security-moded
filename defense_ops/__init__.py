@@ -16,6 +16,11 @@ _EXPORTS: dict[str, str] = {
     "Alert": "defense_ops.alerts",
     "AlertSink": "defense_ops.alerts",
     "build_alert": "defense_ops.alerts",
+    "ALERT_CLOCK_SKEW_OR_REPLAY": "defense_ops.sensor_watchdog",
+    "ALERT_SENSOR_SILENT": "defense_ops.sensor_watchdog",
+    "ALERT_VOLUME_ANOMALY_DROP": "defense_ops.sensor_watchdog",
+    "SensorHeartbeatWatchdog": "defense_ops.sensor_watchdog",
+    "WatchdogStatus": "defense_ops.sensor_watchdog",
 }
 
 _SUBMODULES: frozenset[str] = frozenset(
@@ -29,11 +34,15 @@ _SUBMODULES: frozenset[str] = frozenset(
         "inventory",
         "patching",
         "replay",
+        "sensor_watchdog",
         "timeline",
     }
 )
 
 __all__ = [
+    "ALERT_CLOCK_SKEW_OR_REPLAY",
+    "ALERT_SENSOR_SILENT",
+    "ALERT_VOLUME_ANOMALY_DROP",
     "EXIT_ERROR",
     "EXIT_OK",
     "EXIT_PROBLEM",
@@ -41,6 +50,8 @@ __all__ = [
     "Alert",
     "AlertSink",
     "OpsError",
+    "SensorHeartbeatWatchdog",
+    "WatchdogStatus",
     "alerts",
     "build_alert",
     "common",
@@ -52,6 +63,7 @@ __all__ = [
     "normalize_hostname",
     "patching",
     "replay",
+    "sensor_watchdog",
     "timeline",
     "validate_ascii_target_id",
 ]

@@ -35,6 +35,7 @@ from agents.tier3_roles import (
     Tier3RoleSuite,
 )
 from analysis.sandbox_verify import SandboxConfig, verify_patch
+from defense_ops.sensor_watchdog import SensorHeartbeatWatchdog
 from gateway.durable_gateway import (
     DECEPTION_ACTION,
     DEFAULT_SIG_ALG,
@@ -742,6 +743,7 @@ class OfflinePipelineRunner:
         invariance_probe: InvarianceProbe | None = None,
         drift_tightener: DriftAutoTightener | None = None,
         phantom_shield: PhantomMorphingShield | None = None,
+        sensor_watchdog: SensorHeartbeatWatchdog | None = None,
     ) -> None:
         self.gateway = gateway
         self.analyst_queue: AnalystQueue = gateway.analyst_queue
@@ -812,6 +814,14 @@ class OfflinePipelineRunner:
                 f"got {type(phantom_shield).__name__}"
             )
         self.phantom_shield: PhantomMorphingShield | None = phantom_shield
+        if sensor_watchdog is not None and not isinstance(
+            sensor_watchdog, SensorHeartbeatWatchdog
+        ):
+            raise TypeError(
+                "sensor_watchdog must be SensorHeartbeatWatchdog or None, "
+                f"got {type(sensor_watchdog).__name__}"
+            )
+        self.sensor_watchdog: SensorHeartbeatWatchdog | None = sensor_watchdog
 
     def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Always blocked in offline mode via AdvisorGate."""
@@ -849,6 +859,7 @@ class OfflinePipelineRunner:
         invariance_probe: InvarianceProbe | None = None,
         drift_tightener: DriftAutoTightener | None = None,
         phantom_shield: PhantomMorphingShield | None = None,
+        sensor_watchdog: SensorHeartbeatWatchdog | None = None,
         triage_invalid_json: bool = False,
         calibration_ece: float | None = None,
         phantom_epoch: int = 0,
@@ -902,6 +913,16 @@ class OfflinePipelineRunner:
         active_shield = (
             phantom_shield if phantom_shield is not None else self.phantom_shield
         )
+        if sensor_watchdog is not None and not isinstance(
+            sensor_watchdog, SensorHeartbeatWatchdog
+        ):
+            raise TypeError(
+                "sensor_watchdog must be SensorHeartbeatWatchdog or None, "
+                f"got {type(sensor_watchdog).__name__}"
+            )
+        active_watchdog = (
+            sensor_watchdog if sensor_watchdog is not None else self.sensor_watchdog
+        )
         phantom_headers = (
             active_shield.epoch_headers(
                 epoch=phantom_epoch, context_key=resolved_run_id
@@ -910,6 +931,7 @@ class OfflinePipelineRunner:
             else None
         )
         drift_status: dict[str, Any] | None = None
+        watchdog_status: dict[str, Any] | None = None
 
         # (a) Telemetry ingestion -> reconciled OCSF normalization.
         rec = normalize_stream_reconciled(
@@ -940,6 +962,11 @@ class OfflinePipelineRunner:
                 "audit_receipt": None,
                 "queues": self._queue_counts(),
             }
+
+        if active_watchdog is not None:
+            wd_now = float(now_ts) if now_ts is not None else None
+            active_watchdog.record_ocsf_batch(ocsf_events, now_ts=wd_now)
+            watchdog_status = active_watchdog.evaluate(now_ts=wd_now).to_dict()
 
         # (b) Layer-0 deterministic severity-floor check strictly BEFORE storm dedup.
         layer0 = evaluate_layer0_gate(
@@ -1195,6 +1222,8 @@ class OfflinePipelineRunner:
                 dis_res["drift_tightener"] = drift_status
             if phantom_headers is not None:
                 dis_res["phantom_headers"] = phantom_headers
+            if watchdog_status is not None:
+                dis_res["sensor_watchdog"] = watchdog_status
             return dis_res
 
         # (c3) Deterministic severity floor: model may never lower/close rule alerts.
@@ -1567,7 +1596,63 @@ class OfflinePipelineRunner:
             }
             if phantom_headers is not None:
                 drift_res["phantom_headers"] = phantom_headers
+            if watchdog_status is not None:
+                drift_res["sensor_watchdog"] = watchdog_status
             return drift_res
+
+        # (d2d) SensorHeartbeatWatchdog blind-spot pause gate -> AnalystQueue.
+        if (
+            is_containment
+            and watchdog_status is not None
+            and not watchdog_status["auto_containment_allowed"]
+        ):
+            aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                {
+                    "proposal_id": f"wd-{resolved_run_id}",
+                    "run_id": resolved_run_id,
+                    "guard": "sensor_watchdog",
+                    "action": action,
+                    "target_id": target_id,
+                    "proposal": proposal,
+                    "blind_sensors": list(watchdog_status["blind_sensors"]),
+                    "sensor_watchdog": watchdog_status,
+                    "subgraph_summary": subgraph["summary"],
+                },
+                rejected_by="verifier",
+                reason="sensor_watchdog_blind_spot_paused_containment",
+                proposal_type=proposal_type,
+            )
+            wd_res: dict[str, Any] = {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "paused_by_sensor_watchdog",
+                "bypasses_ai": False,
+                "ai_invoked": True,
+                "executed": False,
+                "tainted": False,
+                "stage_order": [*stage_order, *post_probe_stages, "sensor_watchdog"],
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "severity_floor": severity_floor,
+                "pre_model_gate": pre_gate,
+                "l1b_prompt_guard": l1b_report,
+                "invariance_probe": invariance_report,
+                "l1_l2_calibration": l1_l2_calibration,
+                "sensor_watchdog": watchdog_status,
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": redaction_report,
+                "triage": triage,
+                "verification": verification,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "analyst_queue_entry": aq_entry,
+                "queues": self._queue_counts(),
+            }
+            if drift_status is not None:
+                wd_res["drift_tightener"] = drift_status
+            if phantom_headers is not None:
+                wd_res["phantom_headers"] = phantom_headers
+            return wd_res
 
         # (d3) DurableGateway control plane.
         order_id = _safe_ascii_id(f"ord-{resolved_run_id}", "ord-offline")
@@ -1671,6 +1756,8 @@ class OfflinePipelineRunner:
             if active_shield is not None:
                 gw_err_res["external_error"] = active_shield.normalize_error(exc)
                 gw_err_res["phantom_headers"] = phantom_headers
+            if watchdog_status is not None:
+                gw_err_res["sensor_watchdog"] = watchdog_status
             return gw_err_res
 
         # (d4) Mock least-privilege executor emitting canonical audit receipt.
@@ -1733,6 +1820,8 @@ class OfflinePipelineRunner:
             if active_shield is not None:
                 exec_err_res["external_error"] = active_shield.normalize_error(exc)
                 exec_err_res["phantom_headers"] = phantom_headers
+            if watchdog_status is not None:
+                exec_err_res["sensor_watchdog"] = watchdog_status
             return exec_err_res
 
         # (e) Completed end-to-end offline execution with audit receipt.
@@ -1764,6 +1853,8 @@ class OfflinePipelineRunner:
             done_res["drift_tightener"] = drift_status
         if phantom_headers is not None:
             done_res["phantom_headers"] = phantom_headers
+        if watchdog_status is not None:
+            done_res["sensor_watchdog"] = watchdog_status
         return done_res
 
 

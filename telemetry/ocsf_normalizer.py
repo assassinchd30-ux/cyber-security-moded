@@ -12,6 +12,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from telemetry.auditd_normalizer import (
+    AUDITD_EVENT_SOURCE,
+    SUPPORTED_AUDITD_TYPES,
+    normalize_auditd,
+)
+
 OCSF_VERSION = "1.1.0"
 _MAX_JSON_DEPTH = 64
 
@@ -51,6 +57,8 @@ _SUPPORTED_SOURCES = (
     "trivy",
     "abusech",
     "passive_canary",
+    "linux_auditd",
+    "auditd",
 )
 
 
@@ -239,6 +247,30 @@ def detect_source(record: Mapping[str, Any]) -> str:
         and ("urlhaus_reference" in record or "date_added" in record)
     ):
         return "abusech"
+
+    ev_src = str(record.get("event_source", "")).strip().lower()
+    if ev_src in {AUDITD_EVENT_SOURCE, "auditd"}:
+        return AUDITD_EVENT_SOURCE
+    for line_key in ("raw_line", "auditd_line", "line"):
+        raw_val = record.get(line_key)
+        if isinstance(raw_val, str) and "msg=audit(" in raw_val:
+            return AUDITD_EVENT_SOURCE
+    raw_lines = record.get("lines")
+    if (
+        isinstance(raw_lines, Sequence)
+        and not isinstance(raw_lines, (str, bytes, bytearray))
+        and any(isinstance(item, str) and "msg=audit(" in item for item in raw_lines)
+    ):
+        return AUDITD_EVENT_SOURCE
+    rec_type = record.get("type")
+    rec_msg = record.get("msg")
+    if (
+        isinstance(rec_type, str)
+        and rec_type.strip().upper() in SUPPORTED_AUDITD_TYPES
+        and isinstance(rec_msg, str)
+        and "audit(" in rec_msg
+    ):
+        return AUDITD_EVENT_SOURCE
 
     raise ValueError(f"Unable to detect telemetry source from keys: {sorted(record)}")
 
@@ -1223,14 +1255,23 @@ def normalize_passive_canary(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def normalize_record(
-    record: Mapping[str, Any],
+    record: Mapping[str, Any] | str,
     source: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize a single telemetry JSON object into minimal OCSF v1.1.0."""
+    """Normalize a single telemetry JSON object or auditd line into OCSF v1.1.0."""
+    src_norm = source.strip().lower() if isinstance(source, str) else None
+    if isinstance(record, str):
+        if src_norm in {AUDITD_EVENT_SOURCE, "auditd"} or (
+            src_norm is None and "msg=audit(" in record
+        ):
+            return normalize_auditd(record)
+        raise TypeError(
+            f"Expected mapping telemetry record, got {type(record).__name__}"
+        )
     if not isinstance(record, Mapping):
         raise TypeError(f"Expected mapping telemetry record, got {type(record).__name__}")
     _check_depth(record)
-    resolved = source.lower() if source else detect_source(record)
+    resolved = src_norm if src_norm else detect_source(record)
     if resolved == "sysmon":
         return normalize_sysmon(record)
     if resolved == "zeek":
@@ -1245,6 +1286,8 @@ def normalize_record(
         return normalize_abusech(record)
     if resolved == "passive_canary":
         return normalize_passive_canary(record)
+    if resolved in {AUDITD_EVENT_SOURCE, "auditd"}:
+        return normalize_auditd(record)
     raise ValueError(f"Unsupported telemetry source: {resolved!r}")
 
 
