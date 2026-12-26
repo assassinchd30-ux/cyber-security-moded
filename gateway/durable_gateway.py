@@ -562,6 +562,7 @@ class DurableGateway:
         lease_seconds: int = 60,
         deception_target_allowlist: Sequence[str] | None = None,
         risk_escalation_threshold: float = 0.70,
+        illusionist: Any | None = None,
     ) -> None:
         self.auto_cap_per_hour = require_strict_int(
             auto_cap_per_hour, "auto_cap_per_hour", minimum=1
@@ -602,6 +603,23 @@ class DurableGateway:
             if deception_target_allowlist is not None
             else None
         )
+        if illusionist is not None:
+            if not callable(getattr(illusionist, "handle_redirect", None)):
+                raise TypeError(
+                    "illusionist must implement callable handle_redirect(...)"
+                )
+            if (
+                getattr(illusionist, "zone", None) != "DECEPTION_ZONE"
+                or getattr(illusionist, "production_access", True) is not False
+                or getattr(illusionist, "egress_blocked", False) is not True
+                or getattr(illusionist, "zero_real_data", False) is not True
+            ):
+                raise ValueError(
+                    "illusionist violates Z3 Theorem T7 isolation requirements "
+                    "(zone=DECEPTION_ZONE, production_access=False, "
+                    "egress_blocked=True, zero_real_data=True)"
+                )
+        self.illusionist: Any | None = illusionist
         self.db_path = str(db_path)
         self.kill_switch_file = kill_switch_file
         self.external_state_file = (
@@ -2236,6 +2254,17 @@ class DurableGateway:
         finally:
             self._flush_deferred_rejections(deferred)
 
+        if order["action"] == DECEPTION_ACTION and self.illusionist is not None:
+            deception_receipt = self.illusionist.handle_redirect(
+                trigger=DECEPTION_ACTION,
+                target_id=str(order["target_id"]),
+                actor_id=str(order["collector_id"]),
+                order_id=oid,
+                nonce=stored_token,
+            )
+            receipt["deception_receipt"] = deception_receipt
+            return receipt
+
         if executor is not None:
             if self.in_transaction:
                 raise RuntimeError("Executor callback must never run inside DB tx")
@@ -2259,6 +2288,89 @@ class DurableGateway:
             receipt["executor_result"] = callback_result
 
         return receipt
+
+    def route_silent_duress_redirect(
+        self,
+        duress_result: Mapping[str, Any],
+        *,
+        target_id: str,
+        tenant_id: str = "tenant-lab",
+        order_id: str | None = None,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Route MonolithVault SILENT_DURESS_REDIRECT to isolated IllusionistEngine."""
+        if not isinstance(duress_result, Mapping):
+            raise TypeError("duress_result must be a mapping")
+        if (
+            duress_result.get("status") != "SILENT_DURESS_REDIRECT"
+            or duress_result.get("route") != "DECEPTION_ZONE"
+            or duress_result.get("covert_alarm") is not True
+            or duress_result.get("approved") is not False
+        ):
+            raise ValueError(
+                "duress_result must have status='SILENT_DURESS_REDIRECT', "
+                "route='DECEPTION_ZONE', covert_alarm=True, approved=False"
+            )
+        if self.illusionist is None:
+            raise ProtectedAssetSafeStopError(
+                "No isolated IllusionistEngine configured for SILENT_DURESS_REDIRECT"
+            )
+        tid = validate_ascii_identifier(target_id, "target_id")
+        ten = validate_ascii_identifier(tenant_id, "tenant_id")
+        oid = (
+            validate_ascii_identifier(order_id, "order_id")
+            if order_id is not None
+            else None
+        )
+        ts = self._now(now_ts)
+
+        deception_receipt = self.illusionist.handle_duress_result(
+            duress_result, target_id=tid, order_id=oid
+        )
+        actor_id = "duress-signer"
+        signer_ids = duress_result.get("signer_ids")
+        if (
+            isinstance(signer_ids, Sequence)
+            and not isinstance(signer_ids, (str, bytes))
+            and signer_ids
+        ):
+            actor_id = str(signer_ids[0])
+        elif isinstance(duress_result.get("receipt"), Mapping):
+            actor_id = str(duress_result["receipt"].get("actor_id", actor_id))
+
+        receipt_body: dict[str, Any] = {
+            "order_id": oid,
+            "tenant_id": ten,
+            "target_id": tid,
+            "action": DECEPTION_ACTION,
+            "status": "silent_duress_redirect",
+            "zone": "DECEPTION_ZONE",
+            "production_access": False,
+            "egress_blocked": True,
+            "zero_real_data": True,
+            "production_containment_executed": False,
+            "covert_alarm": True,
+            "canary_token": deception_receipt["canary_token"],
+            "nonce": duress_result.get("nonce"),
+            "executed_at": ts,
+        }
+        with self._write_tx():
+            audit_receipt = self._append_audit_receipt_tx(
+                receipt_body,
+                actor_id=actor_id,
+                reason="silent_duress_redirect",
+                created_at=ts,
+            )
+
+        return {
+            "status": "SILENT_DURESS_REDIRECT",
+            "zone": "DECEPTION_ZONE",
+            "covert_alarm": True,
+            "production_access": False,
+            "production_containment_executed": False,
+            "deception_receipt": deception_receipt,
+            "audit_receipt": audit_receipt,
+        }
 
     def get_containment_state(self, order_id: str) -> dict[str, Any]:
         """Return durable containment lifecycle state for an order."""

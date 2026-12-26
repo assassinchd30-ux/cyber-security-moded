@@ -71,6 +71,10 @@ from pipeline.storm_dedup import (
     SEVERITY_NAME_TO_ID,
     StormDeduplicator,
 )
+from security_core.chameleon_layer import (
+    DriftAutoTightener,
+    PhantomMorphingShield,
+)
 from telemetry.correlate_graph import build_entity_subgraph
 from telemetry.ocsf_normalizer import normalize_stream_reconciled
 
@@ -736,6 +740,8 @@ class OfflinePipelineRunner:
         default_tenant_id: str = "tenant-lab",
         l1b_guard: L1BPromptGuard | None = None,
         invariance_probe: InvarianceProbe | None = None,
+        drift_tightener: DriftAutoTightener | None = None,
+        phantom_shield: PhantomMorphingShield | None = None,
     ) -> None:
         self.gateway = gateway
         self.analyst_queue: AnalystQueue = gateway.analyst_queue
@@ -790,6 +796,22 @@ class OfflinePipelineRunner:
         self.invariance_probe: InvarianceProbe = (
             invariance_probe if invariance_probe is not None else InvarianceProbe()
         )
+        if drift_tightener is not None and not isinstance(
+            drift_tightener, DriftAutoTightener
+        ):
+            raise TypeError(
+                "drift_tightener must be DriftAutoTightener or None, "
+                f"got {type(drift_tightener).__name__}"
+            )
+        self.drift_tightener: DriftAutoTightener | None = drift_tightener
+        if phantom_shield is not None and not isinstance(
+            phantom_shield, PhantomMorphingShield
+        ):
+            raise TypeError(
+                "phantom_shield must be PhantomMorphingShield or None, "
+                f"got {type(phantom_shield).__name__}"
+            )
+        self.phantom_shield: PhantomMorphingShield | None = phantom_shield
 
     def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Always blocked in offline mode via AdvisorGate."""
@@ -825,6 +847,11 @@ class OfflinePipelineRunner:
         risk_score: CompositeRiskScore | float | None = None,
         l1b_guard: L1BPromptGuard | None = None,
         invariance_probe: InvarianceProbe | None = None,
+        drift_tightener: DriftAutoTightener | None = None,
+        phantom_shield: PhantomMorphingShield | None = None,
+        triage_invalid_json: bool = False,
+        calibration_ece: float | None = None,
+        phantom_epoch: int = 0,
     ) -> dict[str, Any]:
         """Execute stages (a)-(e) of the offline Rev C+ defensive pipeline."""
         resolved_run_id = _safe_ascii_id(
@@ -855,6 +882,34 @@ class OfflinePipelineRunner:
             if invariance_probe is not None
             else self.invariance_probe
         )
+        if drift_tightener is not None and not isinstance(
+            drift_tightener, DriftAutoTightener
+        ):
+            raise TypeError(
+                "drift_tightener must be DriftAutoTightener or None, "
+                f"got {type(drift_tightener).__name__}"
+            )
+        active_drift = (
+            drift_tightener if drift_tightener is not None else self.drift_tightener
+        )
+        if phantom_shield is not None and not isinstance(
+            phantom_shield, PhantomMorphingShield
+        ):
+            raise TypeError(
+                "phantom_shield must be PhantomMorphingShield or None, "
+                f"got {type(phantom_shield).__name__}"
+            )
+        active_shield = (
+            phantom_shield if phantom_shield is not None else self.phantom_shield
+        )
+        phantom_headers = (
+            active_shield.epoch_headers(
+                epoch=phantom_epoch, context_key=resolved_run_id
+            )
+            if active_shield is not None
+            else None
+        )
+        drift_status: dict[str, Any] | None = None
 
         # (a) Telemetry ingestion -> reconciled OCSF normalization.
         rec = normalize_stream_reconciled(
@@ -1094,42 +1149,53 @@ class OfflinePipelineRunner:
                 l1_probability=l1_prob,
                 temperature=temp,
             )
-            if l1_l2_calibration["disagreed"]:
-                aq_entry = self.analyst_queue.enqueue_rejected_proposal(
-                    {
-                        "run_id": resolved_run_id,
-                        "proposal": proposal,
-                        "disagreement_set": l1_l2_calibration["disagreement_set"],
-                        "l1_l2_calibration": l1_l2_calibration,
-                    },
-                    rejected_by="verifier",
-                    reason="l1_l2_disagreement",
-                    proposal_type=proposal_type,
-                )
-                return {
-                    "schema": "offline_pipeline_run_v1",
+        if active_drift is not None:
+            drift_status = active_drift.record_observation(
+                disagreed=bool(l1_l2_calibration and l1_l2_calibration["disagreed"]),
+                invalid_json=bool(triage_invalid_json),
+                ece=calibration_ece,
+            )
+        if l1_l2_calibration is not None and l1_l2_calibration["disagreed"]:
+            aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                {
                     "run_id": resolved_run_id,
-                    "status": "routed_l1_l2_disagreement",
-                    "bypasses_ai": False,
-                    "ai_invoked": True,
-                    "executed": False,
-                    "tainted": False,
-                    "stage_order": [*stage_order, "triage", "l1_l2_disagreement"],
-                    "reconciliation": reconciliation,
-                    "storm_dedup": storm_dedup_summary,
-                    "pre_model_gate": pre_gate,
-                    "l1b_prompt_guard": l1b_report,
-                    "invariance_probe": None,
+                    "proposal": proposal,
+                    "disagreement_set": l1_l2_calibration["disagreement_set"],
                     "l1_l2_calibration": l1_l2_calibration,
-                    "subgraph_summary": subgraph["summary"],
-                    "redaction_report": redaction_report,
-                    "triage": triage,
-                    "verification": None,
-                    "gateway_order": None,
-                    "audit_receipt": None,
-                    "analyst_queue_entry": aq_entry,
-                    "queues": self._queue_counts(),
-                }
+                },
+                rejected_by="verifier",
+                reason="l1_l2_disagreement",
+                proposal_type=proposal_type,
+            )
+            dis_res: dict[str, Any] = {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "routed_l1_l2_disagreement",
+                "bypasses_ai": False,
+                "ai_invoked": True,
+                "executed": False,
+                "tainted": False,
+                "stage_order": [*stage_order, "triage", "l1_l2_disagreement"],
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "pre_model_gate": pre_gate,
+                "l1b_prompt_guard": l1b_report,
+                "invariance_probe": None,
+                "l1_l2_calibration": l1_l2_calibration,
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": redaction_report,
+                "triage": triage,
+                "verification": None,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "analyst_queue_entry": aq_entry,
+                "queues": self._queue_counts(),
+            }
+            if drift_status is not None:
+                dis_res["drift_tightener"] = drift_status
+            if phantom_headers is not None:
+                dis_res["phantom_headers"] = phantom_headers
+            return dis_res
 
         # (c3) Deterministic severity floor: model may never lower/close rule alerts.
         rule_max_sev = max(
@@ -1452,6 +1518,57 @@ class OfflinePipelineRunner:
                     "queues": self._queue_counts(),
                 }
 
+        # (d2c) DriftAutoTightener containment pause gate -> AnalystQueue.
+        if (
+            is_containment
+            and active_drift is not None
+            and active_drift.auto_containment_paused
+        ):
+            aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                {
+                    "proposal_id": f"drift-{resolved_run_id}",
+                    "run_id": resolved_run_id,
+                    "guard": "drift_auto_tightener",
+                    "action": action,
+                    "target_id": target_id,
+                    "proposal": proposal,
+                    "drift_tightener": drift_status,
+                    "subgraph_summary": subgraph["summary"],
+                },
+                rejected_by="verifier",
+                reason="drift_auto_tightener_paused_containment",
+                proposal_type=proposal_type,
+            )
+            drift_res: dict[str, Any] = {
+                "schema": "offline_pipeline_run_v1",
+                "run_id": resolved_run_id,
+                "status": "paused_by_drift_tightener",
+                "bypasses_ai": False,
+                "ai_invoked": True,
+                "executed": False,
+                "tainted": False,
+                "stage_order": [*stage_order, *post_probe_stages, "drift_tightener"],
+                "reconciliation": reconciliation,
+                "storm_dedup": storm_dedup_summary,
+                "severity_floor": severity_floor,
+                "pre_model_gate": pre_gate,
+                "l1b_prompt_guard": l1b_report,
+                "invariance_probe": invariance_report,
+                "l1_l2_calibration": l1_l2_calibration,
+                "drift_tightener": drift_status,
+                "subgraph_summary": subgraph["summary"],
+                "redaction_report": redaction_report,
+                "triage": triage,
+                "verification": verification,
+                "gateway_order": None,
+                "audit_receipt": None,
+                "analyst_queue_entry": aq_entry,
+                "queues": self._queue_counts(),
+            }
+            if phantom_headers is not None:
+                drift_res["phantom_headers"] = phantom_headers
+            return drift_res
+
         # (d3) DurableGateway control plane.
         order_id = _safe_ascii_id(f"ord-{resolved_run_id}", "ord-offline")
         evidence_obj = {
@@ -1523,7 +1640,7 @@ class OfflinePipelineRunner:
                 },
                 reason=str(exc),
             )
-            return {
+            gw_err_res: dict[str, Any] = {
                 "schema": "offline_pipeline_run_v1",
                 "run_id": resolved_run_id,
                 "status": status,
@@ -1549,6 +1666,12 @@ class OfflinePipelineRunner:
                 "audit_receipt": None,
                 "queues": self._queue_counts(),
             }
+            if drift_status is not None:
+                gw_err_res["drift_tightener"] = drift_status
+            if active_shield is not None:
+                gw_err_res["external_error"] = active_shield.normalize_error(exc)
+                gw_err_res["phantom_headers"] = phantom_headers
+            return gw_err_res
 
         # (d4) Mock least-privilege executor emitting canonical audit receipt.
         try:
@@ -1579,7 +1702,7 @@ class OfflinePipelineRunner:
                 },
                 reason=str(exc),
             )
-            return {
+            exec_err_res: dict[str, Any] = {
                 "schema": "offline_pipeline_run_v1",
                 "run_id": resolved_run_id,
                 "status": "blocked_by_executor",
@@ -1605,9 +1728,15 @@ class OfflinePipelineRunner:
                 "audit_receipt": None,
                 "queues": self._queue_counts(),
             }
+            if drift_status is not None:
+                exec_err_res["drift_tightener"] = drift_status
+            if active_shield is not None:
+                exec_err_res["external_error"] = active_shield.normalize_error(exc)
+                exec_err_res["phantom_headers"] = phantom_headers
+            return exec_err_res
 
         # (e) Completed end-to-end offline execution with audit receipt.
-        return {
+        done_res: dict[str, Any] = {
             "schema": "offline_pipeline_run_v1",
             "run_id": resolved_run_id,
             "status": "executed",
@@ -1631,6 +1760,11 @@ class OfflinePipelineRunner:
             "audit_receipt": audit_receipt,
             "queues": self._queue_counts(),
         }
+        if drift_status is not None:
+            done_res["drift_tightener"] = drift_status
+        if phantom_headers is not None:
+            done_res["phantom_headers"] = phantom_headers
+        return done_res
 
 
 def _demo_synthetic_events() -> list[dict[str, Any]]:
