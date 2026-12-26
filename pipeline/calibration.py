@@ -330,3 +330,247 @@ class TemperatureCalibrator:
             n_bins=self.n_bins,
             gold_rows_printed=False,
         )
+
+
+DEFAULT_CONFORMAL_ALPHA = 0.05
+MIN_CONFORMAL_CALIBRATION_PER_CLASS = 10
+MIN_CONFORMAL_CALIBRATION_TOTAL = 20
+
+
+def _require_conformal_alpha(alpha: Any) -> float:
+    val = _require_finite_float(alpha, "alpha")
+    if not 0.0 < val < 0.5:
+        raise ValueError(f"alpha must be strictly in (0.0, 0.5), got {val!r}")
+    return val
+
+
+def _finite_sample_conformal_quantile(
+    sorted_scores: Sequence[float],
+    alpha: float,
+) -> float:
+    """Compute finite-sample conformal quantile using ceil((n+1)*(1-alpha))/n."""
+    n = len(sorted_scores)
+    if n < 1:
+        raise ValueError("Cannot compute conformal quantile on empty score sequence")
+    q_level = min(1.0, math.ceil((n + 1) * (1.0 - alpha)) / n)
+    order_idx = min(n, max(1, math.ceil(q_level * n)))
+    return float(sorted_scores[order_idx - 1])
+
+
+@dataclass(frozen=True)
+class ConformalDecision:
+    """Class-conditional (Mondrian) split conformal prediction decision."""
+
+    p_hostile: float
+    prediction_set: frozenset[str]
+    abstain: bool
+    auto_contain_allowed: bool
+    alpha: float
+    q_hostile: float
+    q_benign: float
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "p_hostile": self.p_hostile,
+            "prediction_set": sorted(self.prediction_set),
+            "abstain": self.abstain,
+            "auto_contain_allowed": self.auto_contain_allowed,
+            "alpha": self.alpha,
+            "q_hostile": self.q_hostile,
+            "q_benign": self.q_benign,
+            "reason": self.reason,
+        }
+
+
+class SplitConformalAbstainer:
+    """Mondrian split conformal selective abstainer for containment gating."""
+
+    def __init__(
+        self,
+        *,
+        alpha: float = DEFAULT_CONFORMAL_ALPHA,
+        min_per_class: int = MIN_CONFORMAL_CALIBRATION_PER_CLASS,
+        min_total: int = MIN_CONFORMAL_CALIBRATION_TOTAL,
+    ) -> None:
+        eff_alpha = _require_conformal_alpha(alpha)
+        min_pc = _require_strict_int(min_per_class, "min_per_class")
+        min_tot = _require_strict_int(min_total, "min_total")
+        if min_pc < MIN_CONFORMAL_CALIBRATION_PER_CLASS:
+            raise ValueError(
+                f"min_per_class must be >= {MIN_CONFORMAL_CALIBRATION_PER_CLASS}, "
+                f"got {min_pc}"
+            )
+        if min_tot < MIN_CONFORMAL_CALIBRATION_TOTAL:
+            raise ValueError(
+                f"min_total must be >= {MIN_CONFORMAL_CALIBRATION_TOTAL}, "
+                f"got {min_tot}"
+            )
+        if min_tot < 2 * min_pc:
+            raise ValueError(
+                f"min_total ({min_tot}) must be >= 2 * min_per_class ({2 * min_pc})"
+            )
+
+        self.alpha = eff_alpha
+        self.min_per_class = min_pc
+        self.min_total = min_tot
+        self.alpha_: float = eff_alpha
+        self.q_hostile_: float | None = None
+        self.q_benign_: float | None = None
+        self.n_hostile_: int = 0
+        self.n_benign_: int = 0
+        self.fitted_: bool = False
+
+    def fit(
+        self,
+        probs: Sequence[float],
+        labels: Sequence[int],
+        alpha: float | None = None,
+    ) -> tuple[float, float]:
+        """Fit class-conditional quantiles on held-out calibration (probs, labels)."""
+        eff_alpha = self.alpha if alpha is None else _require_conformal_alpha(alpha)
+        p_list, y_list = _validate_probs_and_labels(probs, labels)
+
+        if len(p_list) < self.min_total:
+            raise ValueError(
+                f"Calibration set requires >= {self.min_total} samples, "
+                f"got {len(p_list)}"
+            )
+        hostile_scores = sorted(
+            1.0 - p for p, y in zip(p_list, y_list, strict=True) if y == 1
+        )
+        benign_scores = sorted(
+            p for p, y in zip(p_list, y_list, strict=True) if y == 0
+        )
+        if len(hostile_scores) < self.min_per_class:
+            raise ValueError(
+                f"Calibration requires >= {self.min_per_class} hostile samples (y=1), "
+                f"got {len(hostile_scores)}"
+            )
+        if len(benign_scores) < self.min_per_class:
+            raise ValueError(
+                f"Calibration requires >= {self.min_per_class} benign samples (y=0), "
+                f"got {len(benign_scores)}"
+            )
+
+        q_hostile = _finite_sample_conformal_quantile(hostile_scores, eff_alpha)
+        q_benign = _finite_sample_conformal_quantile(benign_scores, eff_alpha)
+
+        self.alpha_ = eff_alpha
+        self.q_hostile_ = q_hostile
+        self.q_benign_ = q_benign
+        self.n_hostile_ = len(hostile_scores)
+        self.n_benign_ = len(benign_scores)
+        self.fitted_ = True
+        return q_hostile, q_benign
+
+    def _require_fitted(self) -> tuple[float, float, float]:
+        if not self.fitted_ or self.q_hostile_ is None or self.q_benign_ is None:
+            raise RuntimeError(
+                "SplitConformalAbstainer must be fitted with fit() before use"
+            )
+        return self.q_hostile_, self.q_benign_, self.alpha_
+
+    def predict_set(self, p_hostile: float) -> ConformalDecision:
+        """Compute Mondrian conformal prediction set and fail-closed containment flag."""
+        q_hostile, q_benign, eff_alpha = self._require_fitted()
+        p = _require_finite_float(p_hostile, "p_hostile")
+        if not 0.0 <= p <= 1.0:
+            raise ValueError(f"p_hostile must be in [0.0, 1.0], got {p!r}")
+
+        s_hostile = 1.0 - p
+        s_benign = p
+        labels_in: set[str] = set()
+        if s_hostile <= q_hostile + 1e-12:
+            labels_in.add("hostile")
+        if s_benign <= q_benign + 1e-12:
+            labels_in.add("benign")
+
+        pred_set = frozenset(labels_in)
+        abstain = len(pred_set) != 1
+        auto_contain = (pred_set == frozenset({"hostile"})) and (not abstain)
+        if not pred_set:
+            reason = "empty_prediction_set_ood_fail_closed"
+        elif len(pred_set) == 2:
+            reason = "ambiguous_prediction_set_abstain"
+        elif auto_contain:
+            reason = "singleton_hostile_certified"
+        else:
+            reason = "singleton_benign_certified"
+
+        return ConformalDecision(
+            p_hostile=round(p, 6),
+            prediction_set=pred_set,
+            abstain=abstain,
+            auto_contain_allowed=auto_contain,
+            alpha=round(eff_alpha, 6),
+            q_hostile=round(q_hostile, 6),
+            q_benign=round(q_benign, 6),
+            reason=reason,
+        )
+
+    def evaluate_coverage(
+        self,
+        probs: Sequence[float],
+        labels: Sequence[int],
+    ) -> dict[str, Any]:
+        """Evaluate empirical coverage, abstention rate, and singleton error rate."""
+        q_hostile, q_benign, eff_alpha = self._require_fitted()
+        p_list, y_list = _validate_probs_and_labels(probs, labels)
+
+        n_samples = len(y_list)
+        n_hostile = n_benign = 0
+        covered_total = covered_hostile = covered_benign = 0
+        n_singletons = singleton_errors = 0
+        n_abstained = n_empty = n_ambiguous = 0
+
+        for p, y in zip(p_list, y_list, strict=True):
+            decision = self.predict_set(p)
+            true_label = "hostile" if y == 1 else "benign"
+            is_covered = true_label in decision.prediction_set
+            if is_covered:
+                covered_total += 1
+            if y == 1:
+                n_hostile += 1
+                if is_covered:
+                    covered_hostile += 1
+            else:
+                n_benign += 1
+                if is_covered:
+                    covered_benign += 1
+
+            if decision.abstain:
+                n_abstained += 1
+                if not decision.prediction_set:
+                    n_empty += 1
+                else:
+                    n_ambiguous += 1
+            else:
+                n_singletons += 1
+                if not is_covered:
+                    singleton_errors += 1
+
+        return {
+            "empirical_coverage": round(covered_total / n_samples, 6),
+            "abstention_rate": round(n_abstained / n_samples, 6),
+            "singleton_error_rate": (
+                round(singleton_errors / n_singletons, 6) if n_singletons > 0 else 0.0
+            ),
+            "hostile_coverage": (
+                round(covered_hostile / n_hostile, 6) if n_hostile > 0 else 0.0
+            ),
+            "benign_coverage": (
+                round(covered_benign / n_benign, 6) if n_benign > 0 else 0.0
+            ),
+            "n_samples": n_samples,
+            "n_hostile": n_hostile,
+            "n_benign": n_benign,
+            "n_singletons": n_singletons,
+            "n_abstained": n_abstained,
+            "n_empty": n_empty,
+            "n_ambiguous": n_ambiguous,
+            "alpha": round(eff_alpha, 6),
+            "q_hostile": round(q_hostile, 6),
+            "q_benign": round(q_benign, 6),
+        }
+

@@ -55,6 +55,8 @@ from gateway.rev_c_controls import (
     ControlPlaneError,
     QuarantineQueue,
 )
+from pipeline.calibration import SplitConformalAbstainer
+from pipeline.incident_fusion import IncidentFusionEngine
 from pipeline.invariance_probe import (
     BUDGET_SATURATED_HUMAN_QUEUE,
     InvarianceProbe,
@@ -748,6 +750,8 @@ class OfflinePipelineRunner:
         sensor_watchdog: SensorHeartbeatWatchdog | None = None,
         l3_appsec_guard: L3AppSecGuard | None = None,
         rule_engine: DeterministicRuleEngine | None = None,
+        conformal_abstainer: SplitConformalAbstainer | None = None,
+        incident_fusion: IncidentFusionEngine | None = None,
     ) -> None:
         self.gateway = gateway
         self.analyst_queue: AnalystQueue = gateway.analyst_queue
@@ -842,6 +846,22 @@ class OfflinePipelineRunner:
                 f"got {type(rule_engine).__name__}"
             )
         self.rule_engine: DeterministicRuleEngine | None = rule_engine
+        if conformal_abstainer is not None and not isinstance(
+            conformal_abstainer, SplitConformalAbstainer
+        ):
+            raise TypeError(
+                "conformal_abstainer must be SplitConformalAbstainer or None, "
+                f"got {type(conformal_abstainer).__name__}"
+            )
+        self.conformal_abstainer: SplitConformalAbstainer | None = conformal_abstainer
+        if incident_fusion is not None and not isinstance(
+            incident_fusion, IncidentFusionEngine
+        ):
+            raise TypeError(
+                "incident_fusion must be IncidentFusionEngine or None, "
+                f"got {type(incident_fusion).__name__}"
+            )
+        self.incident_fusion: IncidentFusionEngine | None = incident_fusion
 
     def consult_advisor(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Always blocked in offline mode via AdvisorGate."""
@@ -882,6 +902,8 @@ class OfflinePipelineRunner:
         sensor_watchdog: SensorHeartbeatWatchdog | None = None,
         l3_appsec_guard: L3AppSecGuard | None = None,
         rule_engine: DeterministicRuleEngine | None = None,
+        conformal_abstainer: SplitConformalAbstainer | None = None,
+        incident_fusion: IncidentFusionEngine | None = None,
         triage_invalid_json: bool = False,
         calibration_ece: float | None = None,
         phantom_epoch: int = 0,
@@ -965,6 +987,28 @@ class OfflinePipelineRunner:
         active_rule_engine = (
             rule_engine if rule_engine is not None else self.rule_engine
         )
+        if conformal_abstainer is not None and not isinstance(
+            conformal_abstainer, SplitConformalAbstainer
+        ):
+            raise TypeError(
+                "conformal_abstainer must be SplitConformalAbstainer or None, "
+                f"got {type(conformal_abstainer).__name__}"
+            )
+        active_conformal = (
+            conformal_abstainer
+            if conformal_abstainer is not None
+            else self.conformal_abstainer
+        )
+        if incident_fusion is not None and not isinstance(
+            incident_fusion, IncidentFusionEngine
+        ):
+            raise TypeError(
+                "incident_fusion must be IncidentFusionEngine or None, "
+                f"got {type(incident_fusion).__name__}"
+            )
+        active_fusion = (
+            incident_fusion if incident_fusion is not None else self.incident_fusion
+        )
         phantom_headers = (
             active_shield.epoch_headers(
                 epoch=phantom_epoch, context_key=resolved_run_id
@@ -976,6 +1020,8 @@ class OfflinePipelineRunner:
         watchdog_status: dict[str, Any] | None = None
         appsec_status: dict[str, Any] | None = None
         rule_engine_status: dict[str, Any] | None = None
+        conformal_status: dict[str, Any] | None = None
+        fusion_status: dict[str, Any] | None = None
 
         # (a) Telemetry ingestion -> reconciled OCSF normalization.
         rec = normalize_stream_reconciled(
@@ -1054,6 +1100,18 @@ class OfflinePipelineRunner:
                     ),
                 )
 
+        fusion_now = float(now_ts) if now_ts is not None else None
+        if active_fusion is not None:
+            fusion_signals = active_fusion.extract_signals_from_ocsf(
+                ocsf_events,
+                appsec_status=appsec_status,
+                rule_engine_status=rule_engine_status,
+                now_ts=fusion_now,
+            )
+            active_fusion.ingest_batch(fusion_signals, now_ts=fusion_now)
+            fusion_status = active_fusion.summary(now_ts=fusion_now)
+            stage_order.append("incident_fusion")
+
         # (b) Layer-0 deterministic severity-floor check strictly BEFORE storm dedup.
         layer0 = evaluate_layer0_gate(
             ocsf_events, severity_floor=self.layer0_severity_floor
@@ -1116,6 +1174,8 @@ class OfflinePipelineRunner:
                 layer0_res["l3_appsec"] = appsec_status
             if rule_engine_status is not None:
                 layer0_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                layer0_res["incident_fusion"] = fusion_status
             return layer0_res
 
         # (b2) Deterministic Stage 2 pre-model gate (entropy/Z-score + L0 Prompt-Guard).
@@ -1165,6 +1225,8 @@ class OfflinePipelineRunner:
                     pre_res["l3_appsec"] = appsec_status
                 if rule_engine_status is not None:
                     pre_res["rule_engine"] = rule_engine_status
+                if fusion_status is not None:
+                    pre_res["incident_fusion"] = fusion_status
                 return pre_res
 
         # (b3) Per-field sliding-window L1b Prompt-Guard before triage or gateway.
@@ -1234,6 +1296,8 @@ class OfflinePipelineRunner:
                 l1b_res["l3_appsec"] = appsec_status
             if rule_engine_status is not None:
                 l1b_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                l1b_res["incident_fusion"] = fusion_status
             return l1b_res
         l1b_report = {**l1b_result, "tainted": False}
 
@@ -1291,6 +1355,29 @@ class OfflinePipelineRunner:
                 invalid_json=bool(triage_invalid_json),
                 ece=calibration_ece,
             )
+        if active_fusion is not None and (
+            str(triage["trace"].get("priority", "")).strip().lower()
+            == "high_priority_alert"
+        ):
+            triage_conf = (
+                l1_l2_calibration["calibrated_l1_probability"]
+                if l1_l2_calibration is not None
+                and l1_l2_calibration.get("calibrated_l1_probability") is not None
+                else triage["trace"].get("confidence", 0.85)
+            )
+            triage_signals = [
+                sig
+                for sig in active_fusion.extract_signals_from_ocsf(
+                    ocsf_events,
+                    triage_priority="high_priority_alert",
+                    triage_confidence=triage_conf,
+                    now_ts=fusion_now,
+                )
+                if sig.source_type == "triage_model"
+            ]
+            if triage_signals:
+                active_fusion.ingest_batch(triage_signals, now_ts=fusion_now)
+                fusion_status = active_fusion.summary(now_ts=fusion_now)
         if l1_l2_calibration is not None and l1_l2_calibration["disagreed"]:
             aq_entry = self.analyst_queue.enqueue_rejected_proposal(
                 {
@@ -1337,6 +1424,8 @@ class OfflinePipelineRunner:
                 dis_res["l3_appsec"] = appsec_status
             if rule_engine_status is not None:
                 dis_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                dis_res["incident_fusion"] = fusion_status
             return dis_res
 
         # (c3) Deterministic severity floor: model may never lower/close rule alerts.
@@ -1396,6 +1485,8 @@ class OfflinePipelineRunner:
             }
             if rule_engine_status is not None:
                 sf_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                sf_res["incident_fusion"] = fusion_status
             return sf_res
 
         # (d1) Critic policy gate -> rejected proposals go to AnalystQueue.
@@ -1431,6 +1522,8 @@ class OfflinePipelineRunner:
             }
             if rule_engine_status is not None:
                 critic_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                critic_res["incident_fusion"] = fusion_status
             return critic_res
 
         # (d2) Band 2 sandbox verification for patch proposals.
@@ -1481,6 +1574,8 @@ class OfflinePipelineRunner:
                 }
                 if rule_engine_status is not None:
                     miss_spec_res["rule_engine"] = rule_engine_status
+                if fusion_status is not None:
+                    miss_spec_res["incident_fusion"] = fusion_status
                 return miss_spec_res
             verification = verify_patch(
                 source_dir=patch_spec.source_dir,
@@ -1517,6 +1612,8 @@ class OfflinePipelineRunner:
                 }
                 if rule_engine_status is not None:
                     ver_res["rule_engine"] = rule_engine_status
+                if fusion_status is not None:
+                    ver_res["incident_fusion"] = fusion_status
                 return ver_res
             sandbox_verified = True
 
@@ -1673,6 +1770,8 @@ class OfflinePipelineRunner:
                 }
                 if rule_engine_status is not None:
                     inv_res["rule_engine"] = rule_engine_status
+                if fusion_status is not None:
+                    inv_res["incident_fusion"] = fusion_status
                 return inv_res
 
         # (d2c) DriftAutoTightener containment pause gate -> AnalystQueue.
@@ -1730,6 +1829,8 @@ class OfflinePipelineRunner:
                 drift_res["l3_appsec"] = appsec_status
             if rule_engine_status is not None:
                 drift_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                drift_res["incident_fusion"] = fusion_status
             return drift_res
 
         # (d2d) SensorHeartbeatWatchdog blind-spot pause gate -> AnalystQueue.
@@ -1788,7 +1889,91 @@ class OfflinePipelineRunner:
                 wd_res["l3_appsec"] = appsec_status
             if rule_engine_status is not None:
                 wd_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                wd_res["incident_fusion"] = fusion_status
             return wd_res
+
+        # (d2e) SplitConformalAbstainer selective abstention gate (never overrides T1/T2/T5).
+        if active_conformal is not None:
+            raw_p_hostile: Any = None
+            if (
+                l1_l2_calibration is not None
+                and l1_l2_calibration.get("calibrated_l1_probability") is not None
+            ):
+                raw_p_hostile = l1_l2_calibration["calibrated_l1_probability"]
+            elif (
+                l1_prediction is not None
+                and l1_prediction.get("probability") is not None
+            ):
+                raw_p_hostile = l1_prediction["probability"]
+            elif fusion_status is not None and fusion_status.get("entity_count", 0) > 0:
+                raw_p_hostile = fusion_status["max_fused_probability"]
+            else:
+                raw_p_hostile = triage["trace"].get("confidence", 0.5)
+            p_hostile_val = float(raw_p_hostile)
+            if math.isfinite(p_hostile_val):
+                p_hostile_val = min(1.0, max(0.0, p_hostile_val))
+            decision = active_conformal.predict_set(p_hostile_val)
+            conformal_status = decision.to_dict()
+            if is_containment and (decision.abstain or not decision.auto_contain_allowed):
+                aq_entry = self.analyst_queue.enqueue_rejected_proposal(
+                    {
+                        "proposal_id": f"conf-{resolved_run_id}",
+                        "run_id": resolved_run_id,
+                        "guard": "conformal_abstainer",
+                        "action": action,
+                        "target_id": target_id,
+                        "proposal": proposal,
+                        "conformal_abstainer": conformal_status,
+                        "subgraph_summary": subgraph["summary"],
+                    },
+                    rejected_by="verifier",
+                    reason="conformal_abstainer_paused_containment",
+                    proposal_type=proposal_type,
+                )
+                conf_res: dict[str, Any] = {
+                    "schema": "offline_pipeline_run_v1",
+                    "run_id": resolved_run_id,
+                    "status": "paused_by_conformal_abstainer",
+                    "bypasses_ai": False,
+                    "ai_invoked": True,
+                    "executed": False,
+                    "tainted": False,
+                    "stage_order": [
+                        *stage_order,
+                        *post_probe_stages,
+                        "conformal_abstainer",
+                    ],
+                    "reconciliation": reconciliation,
+                    "storm_dedup": storm_dedup_summary,
+                    "severity_floor": severity_floor,
+                    "pre_model_gate": pre_gate,
+                    "l1b_prompt_guard": l1b_report,
+                    "invariance_probe": invariance_report,
+                    "l1_l2_calibration": l1_l2_calibration,
+                    "conformal_abstainer": conformal_status,
+                    "subgraph_summary": subgraph["summary"],
+                    "redaction_report": redaction_report,
+                    "triage": triage,
+                    "verification": verification,
+                    "gateway_order": None,
+                    "audit_receipt": None,
+                    "analyst_queue_entry": aq_entry,
+                    "queues": self._queue_counts(),
+                }
+                if drift_status is not None:
+                    conf_res["drift_tightener"] = drift_status
+                if phantom_headers is not None:
+                    conf_res["phantom_headers"] = phantom_headers
+                if watchdog_status is not None:
+                    conf_res["sensor_watchdog"] = watchdog_status
+                if appsec_status is not None:
+                    conf_res["l3_appsec"] = appsec_status
+                if rule_engine_status is not None:
+                    conf_res["rule_engine"] = rule_engine_status
+                if fusion_status is not None:
+                    conf_res["incident_fusion"] = fusion_status
+                return conf_res
 
         # (d3) DurableGateway control plane.
         order_id = _safe_ascii_id(f"ord-{resolved_run_id}", "ord-offline")
@@ -1898,6 +2083,10 @@ class OfflinePipelineRunner:
                 gw_err_res["l3_appsec"] = appsec_status
             if rule_engine_status is not None:
                 gw_err_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                gw_err_res["incident_fusion"] = fusion_status
+            if conformal_status is not None:
+                gw_err_res["conformal_abstainer"] = conformal_status
             return gw_err_res
 
         # (d4) Mock least-privilege executor emitting canonical audit receipt.
@@ -1966,6 +2155,10 @@ class OfflinePipelineRunner:
                 exec_err_res["l3_appsec"] = appsec_status
             if rule_engine_status is not None:
                 exec_err_res["rule_engine"] = rule_engine_status
+            if fusion_status is not None:
+                exec_err_res["incident_fusion"] = fusion_status
+            if conformal_status is not None:
+                exec_err_res["conformal_abstainer"] = conformal_status
             return exec_err_res
 
         # (e) Completed end-to-end offline execution with audit receipt.
@@ -2003,6 +2196,10 @@ class OfflinePipelineRunner:
             done_res["l3_appsec"] = appsec_status
         if rule_engine_status is not None:
             done_res["rule_engine"] = rule_engine_status
+        if fusion_status is not None:
+            done_res["incident_fusion"] = fusion_status
+        if conformal_status is not None:
+            done_res["conformal_abstainer"] = conformal_status
         return done_res
 
 
